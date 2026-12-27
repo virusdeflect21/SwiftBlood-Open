@@ -1,0 +1,88 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+PATH=/usr/bin:/bin
+LC_ALL=C
+export PATH LC_ALL
+usage() {
+    printf '%s\n' 'SwiftBlood-Open: native Blood CPU launcher preview' \
+        '  sh ./swiftblood run CHANNEL_MODEL.f32 "prompt" [MAX_BYTES]' \
+        '  sh ./swiftblood inspect CHANNEL_MODEL.f32' \
+        '  sh ./swiftblood run-klm KLM_MODEL.swk KLM.lex "prompt" [MAX_TOKENS]' \
+        '  sh ./swiftblood inspect-klm KLM_MODEL.swk KLM.lex' \
+        '  sh ./swiftblood version'
+}
+die() { printf '%s\n' "swiftblood: $1" >&2; exit 2; }
+# Return an absolute or explicitly relative filename, never an option.
+check_pin() {
+    [ -f "$1" ] && [ -r "$1" ] && [ ! -L "$1" ] || die 'expected a readable regular local file (not a symlink)'
+    [ "$(stat -c '%s' -- "$1")" = "$2" ] || die 'unsupported file: incorrect size'
+    sum=$(sha256sum < "$1")
+    [ "${sum%% *}" = "$3" ] || die 'unsupported file: incorrect checksum'
+}
+case ${1:-} in
+    -h|--help|help|'') usage; exit 0 ;;
+    version) [ "$#" = 1 ] || die 'version takes no arguments' ;;
+    run) [ "$#" = 3 ] || [ "$#" = 4 ] || die 'use: run CHANNEL_MODEL.f32 "prompt" [MAX_BYTES]'
+         n=${4:-72}
+         case $n in ''|*[!0-9]*|0*) die 'MAX_BYTES must be 1..512 without leading zeros' ;; esac
+         [ "${#n}" -le 3 ] && [ "$n" -le 512 ] || die 'MAX_BYTES exceeds 512'
+         [ -n "$3" ] || die 'prompt must not be empty'
+         [ "${#3}" -le "$((4096-n-5))" ] || die 'prompt plus framing and output exceed 4096 bytes' ;;
+    inspect) [ "$#" = 2 ] || die 'expected one Channel model path' ;;
+    run-klm) [ "$#" = 4 ] || [ "$#" = 5 ] || die 'use: run-klm KLM_MODEL.swk KLM.lex "prompt" [MAX_TOKENS]'
+             n=${5:-16}
+             case $n in ''|*[!0-9]*|0*) die 'MAX_TOKENS must be 1..128 without leading zeros' ;; esac
+             [ "${#n}" -le 3 ] && [ "$n" -le 128 ] || die 'MAX_TOKENS exceeds 128'
+             [ -n "$4" ] && [ "${#4}" -le 512 ] || die 'KLM prompt must be 1..512 UTF-8 bytes' ;;
+    inspect-klm) [ "$#" = 3 ] || die 'expected one KLM model and one lexical table path' ;;
+    *) die 'unknown command; try --help' ;;
+esac
+root=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)
+runtime="$root/bin/swift-engine"
+[ "$(uname -s)" = Linux ] && [ "$(uname -m)" = x86_64 ] || die 'requires Linux x86-64'
+[ -f "$runtime" ] && [ -x "$runtime" ] || die 'runtime missing; use the extracted native Linux release archive'
+sum=$(sha256sum < "$runtime")
+[ "${sum%% *}" = '31dfd9d0bc154a58b93400252071fd1c9c663269d27da3960eb535f947bae824' ] || die 'unexpected runtime checksum'
+if [ "$1" = version ]; then
+    printf '%s\n' 'SwiftBlood-Open native CPU launcher preview 0.1.0; pinned engine source 0.1.1'
+    exit 0
+fi
+# Keep inputs immutable for the duration of the run. No model is fetched or changed.
+case $2 in /*) model=$2 ;; *) model="./$2" ;; esac
+case $1 in
+    run|inspect)
+        check_pin "$model" 3999196 'e5134b0d3ea61570a16a12d25cb7ab882e4b1e18e370f66c697ab315eae2d3cb'
+        ;;
+    run-klm|inspect-klm)
+        case $3 in /*) lex=$3 ;; *) lex="./$3" ;; esac
+        check_pin "$model" 131312596 'af29d46976d79bdcd76074b760d08e222e6d6305b9d4bc1794ca8717b5ebd9bd'
+        check_pin "$lex" 77243 '51d129bfa12be601afaad029745811dea5bb0e2e9976155942aa33f127178995'
+        ;;
+esac
+case $1 in
+    inspect) exec env -i PATH="$PATH" LC_ALL="$LC_ALL" BLOOD_THREADS=4 "$runtime" channel-inspect "$model" --device cpu ;;
+    inspect-klm) exec env -i PATH="$PATH" LC_ALL="$LC_ALL" BLOOD_THREADS=4 "$runtime" inspect "$model" "$lex" --device cpu ;;
+    run|run-klm)
+        umask 077
+        work=$(mktemp -d /tmp/swiftblood.XXXXXXXXXX)
+        trap 'rm -f -- "$work/input" "$work/output"; rmdir -- "$work"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
+        if [ "$1" = run ]; then
+            printf 'U:%s\nA:' "$3" >"$work/input"
+            env -i PATH="$PATH" LC_ALL="$LC_ALL" BLOOD_THREADS=4 "$runtime" channel-generate "$model" "$work/input" --max-bytes "$n" --device cpu >"$work/output"
+        else
+            printf '%s' "$4" >"$work/input"
+            iconv -f UTF-8 -t UTF-8 "$work/input" >/dev/null || die 'KLM prompt is not valid UTF-8'
+            env -i PATH="$PATH" LC_ALL="$LC_ALL" BLOOD_THREADS=4 "$runtime" chat "$model" "$lex" "$work/input" --max-tokens "$n" --device cpu >"$work/output"
+        fi
+        if [ -t 1 ]; then
+            cat -v -- "$work/output"
+            printf '\n'
+        else
+            cat -- "$work/output"
+        fi
+        ;;
+esac

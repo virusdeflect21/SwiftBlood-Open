@@ -1,0 +1,21 @@
+SwiftKLM-Lex experimental native hybrid — modified derivative.
+
+Upstream model: MinimaLabs/KLM-1.6-Chat
+https://huggingface.co/MinimaLabs/KLM-1.6-Chat/tree/8fb7672abf4334913d92627c1bd2b568e0c7e5c1
+Upstream license: Apache License, Version 2.0 (see LICENSE-KLM).
+Original source safetensors SHA256:
+1f71a9a82b27e72b84f557492e4dc16f6f234b8aca93e521590fbc258013f27e
+
+Modifications: source model tensor layouts converted for native row-major
+inference; dense inner matrices quantized to signed Q8; exact FP32 source
+input/tied readout, ngram weights and original token keys retained; six GQA
+layers use bounded 256-source-token K/V rings; source original tokenizer
+metadata compiled to a native internal ByteLevel BPE lexical emulator;
+source token-step GDN2/conv/FFN/depth residual operations implemented in
+Blood. Native single-user chat framing and source-compatible decoder.
+Modified implementation/weights are experimental, not an official release
+or endorsement from upstream. No original source FP32 checkpoint distributed.
+
+Blood compiler/runtime portions: Anomaly, MIT License (see LICENSE-BLOOD
+and BLOOD third-party notices), source toolchain v0.0.22. Unicode data
+notice supplied separately.
