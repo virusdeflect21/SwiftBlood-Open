@@ -21,7 +21,12 @@ def _finetune_main(argv: list[str]) -> int:
     ap.add_argument("model", help="path to .sfw file")
     ap.add_argument("--dataset", required=True, help=".jsonl or .txt dataset")
     ap.add_argument("--eval-dataset", help=".jsonl or .txt eval dataset")
-    ap.add_argument("--key-file", help="key .txt path (else hidden prompt)")
+    ap.add_argument("--key-file", help="owner or demo key .txt path "
+                    "(else hidden prompt); demo keys only unlock their "
+                    "signed permission list")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="validate config+dataset+key permissions, "
+                    "print plan, do not train")
     ap.add_argument("--expected-key-id", help="pin signer key_id")
     ap.add_argument("--output-dir", default="swiftblood-finetune")
     ap.add_argument("--method", default="lora",
@@ -102,7 +107,11 @@ def _finetune_main(argv: list[str]) -> int:
                   require_signature=True)
     result = model.finetune(a.dataset, config,
                             eval_dataset=a.eval_dataset,
-                            key_file=a.key_file, prompt_key=True)
+                            key_file=a.key_file, prompt_key=True,
+                            dry_run=a.dry_run)
+    if a.dry_run:
+        print(json.dumps(result, indent=2, default=str))
+        return 0
     print(json.dumps({"output_dir": result.output_dir,
                       "steps": result.steps,
                       "final_loss": result.final_loss,
@@ -165,6 +174,9 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument("model", help="path to .sfw file")
         ap.add_argument("prompt", nargs="*",
                         help="prompt (omit for interactive chat)")
+        ap.add_argument("--demo-keys", action="store_true",
+                        help="list demo-key grants + permission lists "
+                        "in the signed manifest, then exit")
         ap.add_argument("--inspect", action="store_true",
                         help="validate, show name/size/signature info")
         ap.add_argument("--max-tokens", type=int, default=256)
@@ -209,6 +221,9 @@ def main(argv: list[str] | None = None) -> int:
                     proof = json.load(f)
             print(json.dumps(model.authorize_action(a.check_action, proof),
                              indent=2))
+            return 0
+        if a.demo_keys:
+            print(json.dumps(model.demo_keys(), indent=2))
             return 0
         if a.inspect:
             info = model.inspect()

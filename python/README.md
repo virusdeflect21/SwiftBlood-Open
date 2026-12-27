@@ -116,7 +116,7 @@ allowlisted embedded names and confined extraction, streams tensors in
 bounded chunks, and parses the tokenizer lazily on first use. Model
 files cannot execute code; remote code is never trusted.
 
-## Finetuning via owner key (gated)
+## Finetuning via owner/demo key (gated)
 
 Only the **closed-source** side generates keys and signs packages.
 This open package launches without a key and allows finetuning
@@ -152,6 +152,38 @@ Methods: `sft`, `full`, `continued-pretrain`, `instruction`,
 dataset streaming, packing/masking, checkpoint/resume, and eval.
 QLoRA/sub-Q8 training is rejected per the Q8 intelligence floor.
 Missing backends (torch/peft/trl) fail closed — never fake training.
+Validate config + dataset + key permissions without training:
+`swiftblood finetune model.sfw --dataset data.jsonl --dry-run`.
+
+### Demo keys (scoped permissions)
+
+A demo key is a separate Ed25519 key (SHA-256 `key_id`) generated
+only by the closed-source side. Its grant — permission list, deny
+list, expiry, max uses, model scope — is signed by the owner into
+the model manifest, so tampering with permissions breaks the
+manifest signature. Default demo permissions: finetune with
+LoRA/adapter only, adapter export only, dataset ≤2000 examples,
+≤500 steps, ≤3 epochs, seq_len ≤2048, LoRA r ≤32. Demo keys can
+never abliterate, extract, merge, distill, modify, export weights,
+or full-finetune. The finetune context (method/dataset size/steps/
+epochs/seq_len/r/export) is bound into the signed challenge and
+checked fail-closed before training. Owner key keeps full rights.
+
+```bash
+swiftblood model.sfw --demo-keys   # list grants + permission lists
+swiftblood finetune model.sfw --dataset data.jsonl --method lora \
+  --key-file demo-key.txt --dry-run
+```
+
+```python
+print(model.demo_keys())  # public grants, no secrets
+result = model.finetune("data.jsonl", FinetuneConfig(method="lora"),
+                        key_file="demo-key.txt", dry_run=True)
+```
+
+Honest limit: `max_uses` is counted per process client-side and is
+only authoritative when hosted (server-side counting/revocation).
+Quantizing carries demo grants with the same owner `key_id`.
 
 ## Quantization and compression (non-gated)
 

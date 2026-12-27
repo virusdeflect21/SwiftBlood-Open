@@ -261,14 +261,29 @@ ACTIONS_GATED = {"finetune", "train", "export", "modify", "merge", "distill",
 
 
 def action_challenge(action: str, key_id: str, weights_sha256: str,
-                     nonce_hex: str) -> dict[str, Any]:
-    """Canonical challenge an owner key must sign for a gated action."""
+                     nonce_hex: str, *, demo_key_id: str | None = None,
+                     context: dict[str, Any] | None = None,
+                     ) -> dict[str, Any]:
+    """Canonical challenge a key must sign for a gated action.
+
+    Owner proofs keep the original shape. Demo-key proofs additionally
+    bind ``demo_key_id`` and the finetune ``context`` (method, dataset
+    size, steps, ...) into the signed challenge, so permissions cannot
+    be checked against one context and spent on another.
+    """
     if action not in ACTIONS_GATED:
         raise ActionBlockedError(f"action {action!r} is not a gated action")
     if not _is_hex(nonce_hex, 64):
         raise ActionBlockedError("challenge nonce must be 32 bytes hex")
-    return {"action": action, "key_id": key_id,
-            "weights_sha256": weights_sha256, "nonce_hex": nonce_hex}
+    challenge = {"action": action, "key_id": key_id,
+                 "weights_sha256": weights_sha256,
+                 "nonce_hex": nonce_hex}
+    if demo_key_id is not None:
+        if not _is_hex(demo_key_id, 16):
+            raise ActionBlockedError("demo_key_id malformed")
+        challenge["demo_key_id"] = demo_key_id
+        challenge["context"] = dict(context or {})
+    return challenge
 
 
 def verify_action_proof(
@@ -280,11 +295,17 @@ def verify_action_proof(
     expected_key_id: str | None = None,
     revocations: Iterable[str] | None = None,
     challenge_weights_sha256: str | None = None,
+    context: dict[str, Any] | None = None,
+    demo_uses_used: int = 0,
+    now: float | None = None,
 ) -> dict[str, Any]:
     """Allow launch-class actions; block finetune-class without key proof.
 
-    ``proof`` is {"action", "key_id", "nonce_hex", "challenge_sig_hex"}
-    signed externally by the owner private key. Fail-closed.
+    Owner proof: {"action", "key_id", "nonce_hex", "challenge_sig_hex"}
+    signed by the owner key -- full rights. Demo proof additionally
+    carries "demo_key_id" + "context" and is signed by that demo key;
+    the owner-signed grant in the manifest must allow this action in
+    this context (see demokeys.check_demo_permission), fail-closed.
     """
     info = verify_signed_package(
         package,
@@ -293,28 +314,63 @@ def verify_action_proof(
         revocations=revocations,
     )
     if action in ACTIONS_LAUNCH:
-        return {**info, "action": action, "proof": "none-required"}
+        return {**info, "action": action, "proof": "none-required",
+                "role": "launch"}
     if action not in ACTIONS_GATED:
         raise ActionBlockedError(f"unknown action {action!r} (fail-closed)")
     if not isinstance(proof, dict):
         raise ActionBlockedError(
-            f"{action} is blocked: owner key proof required")
+            f"{action} is blocked: owner or demo key proof required")
     if proof.get("action") != action or proof.get("key_id") != info["key_id"]:
         raise ActionBlockedError(f"{action} is blocked: proof mismatch")
     if not _is_hex(proof.get("nonce_hex"), 64) or not _is_hex(
         proof.get("challenge_sig_hex"), 128
     ):
         raise ActionBlockedError(f"{action} is blocked: malformed proof")
+    manifest = package["manifest"]
+    demo_key_id = proof.get("demo_key_id")
+    if demo_key_id is None:
+        challenge = action_challenge(
+            action, info["key_id"],
+            challenge_weights_sha256 or info["weights_sha256"],
+            proof["nonce_hex"])
+        pub = bytes.fromhex(manifest["public_key_hex"])
+        sig = bytes.fromhex(proof["challenge_sig_hex"])
+        if not ed25519_verify(pub, _canon(challenge), sig):
+            raise ActionBlockedError(
+                f"{action} is blocked: key proof does not verify")
+        return {**info, "action": action, "proof": "ed25519-challenge",
+                "role": "owner", "nonce_hex": proof["nonce_hex"]}
+    # Demo key path: grant must exist in the owner-signed manifest,
+    # allow this action/context, and the proof must verify against
+    # the demo public key over the context-bound challenge.
+    from . import demokeys
+    grant = demokeys.find_grant(manifest, demo_key_id)
+    if grant is None:
+        raise ActionBlockedError(
+            f"{action} is blocked: demo key not granted for this model")
+    proof_context = proof.get("context")
+    if not isinstance(proof_context, dict):
+        raise ActionBlockedError(f"{action} is blocked: malformed proof")
+    if context is not None and dict(context) != proof_context:
+        raise ActionBlockedError(
+            f"{action} is blocked: context does not match signed proof")
+    summary = demokeys.check_demo_permission(
+        grant, action, proof_context, now=now,
+        uses_used=demo_uses_used, revocations=revocations)
     challenge = action_challenge(
         action, info["key_id"],
         challenge_weights_sha256 or info["weights_sha256"],
-        proof["nonce_hex"])
-    pub = bytes.fromhex(package["manifest"]["public_key_hex"])
+        proof["nonce_hex"], demo_key_id=demo_key_id,
+        context=proof_context)
+    pub = bytes.fromhex(grant["public_key_hex"])
     sig = bytes.fromhex(proof["challenge_sig_hex"])
     if not ed25519_verify(pub, _canon(challenge), sig):
         raise ActionBlockedError(
-            f"{action} is blocked: key proof does not verify")
-    return {**info, "action": action, "proof": "ed25519-challenge",
+            f"{action} is blocked: demo key proof does not verify")
+    return {**info, "action": action, "proof": "ed25519-demo-challenge",
+            "role": "demo", "demo_key_id": demo_key_id,
+            "demo_label": grant["label"], "permissions": summary,
             "nonce_hex": proof["nonce_hex"]}
 
 

@@ -23,7 +23,15 @@ from .gpu import DeviceInfo, cuda_devices, gpu_info, resolve_device, vram_report
 from .model import Engine, Model
 from .security import AuditEvent, RateLimiter
 from .quantize import compress_container, inspect_weights, quantize_file, quantize_sfw, size_options
+from .demokeys import (
+    DEFAULT_DEMO_DENY,
+    DEFAULT_DEMO_PERMISSIONS,
+    check_demo_permission,
+)
 from .training import (
+    count_dataset_examples,
+    detect_dataset_format,
+    finetune_context,
     METHODS,
     FinetuneConfig,
     Trainer,
@@ -36,7 +44,7 @@ from .training import (
 )
 from .types import GenerationResult, ModelInfo, Stats
 
-__version__ = "0.6.0"
+__version__ = "0.7.0"
 __all__ = [
     "Engine",
     "Model",
@@ -51,6 +59,12 @@ __all__ = [
     "ModelInfo",
     "Stats",
     "verify_launch_package",
+    "check_demo_permission",
+    "DEFAULT_DEMO_PERMISSIONS",
+    "DEFAULT_DEMO_DENY",
+    "count_dataset_examples",
+    "detect_dataset_format",
+    "finetune_context",
     "FinetuneConfig",
     "Trainer",
     "TrainResult",

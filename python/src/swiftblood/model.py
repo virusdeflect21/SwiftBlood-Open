@@ -4,7 +4,7 @@ import secrets
 from pathlib import Path
 from typing import Iterator, Sequence
 
-from . import _blood, _sfw, _verify, gpu, security
+from . import _blood, _sfw, _verify, demokeys, gpu, security
 from .backends import Backend, HFBackend, Message, MockBackend, NativeBackend
 from .errors import (
     ActionBlockedError,
@@ -73,6 +73,7 @@ class Model:
         self._revocations = revocations
         self._require_signature = require_signature
         self._used_nonces: set[str] = set()
+        self._demo_uses: dict[str, int] = {}
         self._audit_hook = audit_hook
         self.audit_log: list[dict] = []
         self._rate_limiter = security.RateLimiter(rate_limit_per_minute)
@@ -125,6 +126,22 @@ class Model:
         """Signed-hash fingerprint; modified/abliterated copies differ."""
         return security.fingerprint(self._ensure_manifest(), self._size)
 
+    def demo_keys(self) -> list[dict]:
+        """Public demo-key grants in the signed manifest (no secrets).
+
+        Each grant: label, key_id, permission list, deny list, expiry,
+        max uses. Demo private keys are generated closed-side only and
+        handed to whoever may finetune within those permissions.
+        """
+        manifest = self._ensure_manifest()
+        keygate = manifest.get("keygate")
+        if not keygate:
+            return []
+        _verify.verify_signed_package(
+            keygate, expected_key_id=self._expected_key_id,
+            revocations=self._revocations)
+        return demokeys.demo_grants(keygate["manifest"])
+
     def _audit(self, action, allowed, detail=""):
         security.emit_audit(
             self._audit_hook, self.audit_log,
@@ -143,7 +160,9 @@ class Model:
         )
 
     # -- finetune controls (verify-only; no private key, no training) --
-    def make_action_challenge(self, action: str) -> dict:
+    def make_action_challenge(self, action: str, *,
+                              demo_key_id: str | None = None,
+                              context: dict | None = None) -> dict:
         """Challenge for an owner key to sign *outside* this package.
 
         Keys are generated only by the closed-source side; this open
@@ -160,9 +179,11 @@ class Model:
                 f"{action} is blocked: model is unsigned, no owner key")
         return _verify.action_challenge(
             action, self.key_id, manifest["payload_sha256"],
-            secrets.token_hex(32))
+            secrets.token_hex(32), demo_key_id=demo_key_id,
+            context=context)
 
-    def authorize_action(self, action: str, proof: dict | None = None) -> dict:
+    def authorize_action(self, action: str, proof: dict | None = None,
+                         *, context: dict | None = None) -> dict:
         """Allow launch-class actions; block finetune-class w/o key proof.
 
         ``proof`` = {"action", "key_id", "nonce_hex",
@@ -189,19 +210,27 @@ class Model:
         expected = (att.get("source_payload_sha256")
                     if att and not att.get("signed")
                     else manifest["payload_sha256"])
+        demo_id = proof.get("demo_key_id") if isinstance(proof, dict) else None
         result = _verify.verify_action_proof(
             manifest["keygate"], action, proof,
             expected_weights_sha256=expected,
             expected_key_id=self._expected_key_id,
             revocations=self._revocations,
             challenge_weights_sha256=manifest["payload_sha256"],
+            context=context,
+            demo_uses_used=self._demo_uses.get(demo_id, 0),
         )
         nonce = result["nonce_hex"]
         if nonce in self._used_nonces:
             self._audit(action, False, "proof-replayed")
             raise ActionBlockedError(f"{action} is blocked: proof replayed")
         self._used_nonces.add(nonce)
-        self._audit(action, True, "owner-key-proof")
+        if result.get("role") == "demo":
+            did = result["demo_key_id"]
+            self._demo_uses[did] = self._demo_uses.get(did, 0) + 1
+            result["demo_uses_used"] = self._demo_uses[did]
+        self._audit(action, True,
+                    f"{result.get('role', 'owner')}-key-proof")
         return result
 
     @property

@@ -231,6 +231,83 @@ def _ed25519_sign(seed: bytes, msg: bytes) -> bytes:
     return R + S.to_bytes(32, "little")
 
 
+def _pub_from_seed(seed: bytes) -> bytes:
+    h = hashlib.sha512(seed).digest()
+    a = 2**254 + sum(2**i * _verify._bit(h, i) for i in range(3, 254))
+    P = _verify._scalarmult(_verify._B, a)
+    bits = [(P[1] >> i) & 1 for i in range(255)] + [P[0] & 1]
+    return bytes(sum(bits[i * 8 + j] << j for j in range(8))
+                 for i in range(32))
+
+
+def count_dataset_examples(path: str | Path) -> int:
+    """Stream-count dataset examples (never loads the dataset)."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"dataset not found: {p} "
+                         "(expected .jsonl or .txt)")
+    n = 0
+    with open(p, encoding="utf-8") as f:
+        for line in f:
+            if line.strip():
+                n += 1
+    return n
+
+
+def detect_dataset_format(path: str | Path) -> dict:
+    """Sniff first examples: text/messages/prompt/preference/kto."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"dataset not found: {p}")
+    kinds: dict[str, int] = {}
+    total = 0
+    with open(p, encoding="utf-8") as f:
+        for line in f:
+            if not line.strip():
+                continue
+            total += 1
+            if total > 200:
+                continue
+            if p.suffix != ".jsonl":
+                kinds["text"] = kinds.get("text", 0) + 1
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                kinds["invalid-json"] = kinds.get("invalid-json", 0) + 1
+                continue
+            if isinstance(obj, dict) and "chosen" in obj and "rejected" in obj:
+                k = "preference"
+            elif isinstance(obj, dict) and "label" in obj:
+                k = "kto"
+            elif isinstance(obj, dict) and isinstance(obj.get("messages"), list):
+                k = "messages"
+            elif isinstance(obj, dict) and isinstance(obj.get("prompt"), str):
+                k = "prompt"
+            elif isinstance(obj, dict) and isinstance(obj.get("text"), str):
+                k = "text"
+            else:
+                k = "unknown"
+            kinds[k] = kinds.get(k, 0) + 1
+    return {"path": str(p), "examples": total, "kinds": kinds,
+            "format": max(kinds, key=kinds.get) if kinds else "empty"}
+
+
+def finetune_context(config: FinetuneConfig,
+                     dataset: str | Path | None = None) -> dict:
+    """Context bound into a demo-key challenge (permissions checked
+    against exactly this; owner keys ignore limits)."""
+    examples = count_dataset_examples(dataset) if dataset else 0
+    per_step = max(1, config.batch_size * config.grad_accum_steps)
+    steps = config.max_steps if config.max_steps > 0 else max(
+        1, math.ceil(examples * config.epochs / per_step)) if examples else 0
+    return {"method": config.method, "dataset_examples": examples,
+            "steps": steps, "epochs": config.epochs,
+            "seq_len": config.seq_len, "lora_r": config.lora_r,
+            "export_kind": "adapter" if config.method in _PEFT_METHODS
+            else "weights"}
+
+
 def _read_key(key: str | None, key_file: str | Path | None,
               prompt: bool) -> bytearray:
     """Get owner key hex: explicit, key .txt path, or hidden prompt.
@@ -262,21 +339,43 @@ def _read_key(key: str | None, key_file: str | Path | None,
 
 def unlock_finetune(model, *, key: str | None = None,
                     key_file: str | Path | None = None,
-                    prompt: bool = True) -> dict:
-    """Ask for owner key, sign challenge in memory, verify, discard key.
+                    prompt: bool = True,
+                    config: FinetuneConfig | None = None,
+                    dataset: str | Path | None = None) -> dict:
+    """Ask for owner/demo key, sign challenge in memory, verify, discard.
 
-    Correct key allows finetuning this .sfw; wrong key blocks.
+    Owner key: full rights. Demo key: only the permissions in its
+    owner-signed manifest grant, checked against the finetune context
+    (method/dataset size/steps/epochs/seq_len/lora_r/export) which is
+    bound into the signed challenge. Wrong key / over-limit context
+    blocks before any training.
     """
-    challenge = model.make_action_challenge("finetune")
     seed = _read_key(key, key_file, prompt)
     try:
+        pub = _pub_from_seed(bytes(seed))
+        entered_key_id = _verify.key_id_of(pub)
+        if entered_key_id == model.key_id:
+            challenge = model.make_action_challenge("finetune")
+            sig = _ed25519_sign(bytes(seed), _verify._canon(challenge))
+            proof = {**challenge, "challenge_sig_hex": sig.hex()}
+            return model.authorize_action("finetune", proof)
+        grants = {g["key_id"]: g for g in model.demo_keys()}
+        if entered_key_id not in grants:
+            raise ActionBlockedError(
+                "finetune is blocked: key is neither the owner key "
+                "nor a demo key granted for this model")
+        cfg = (config or FinetuneConfig()).validate()
+        context = finetune_context(cfg, dataset)
+        challenge = model.make_action_challenge(
+            "finetune", demo_key_id=entered_key_id, context=context)
         sig = _ed25519_sign(bytes(seed), _verify._canon(challenge))
+        proof = {**challenge, "challenge_sig_hex": sig.hex()}
+        return model.authorize_action("finetune", proof,
+                                      context=context)
     finally:
         for i in range(len(seed)):
             seed[i] = 0
         del seed
-    proof = {**challenge, "challenge_sig_hex": sig.hex()}
-    return model.authorize_action("finetune", proof)
 
 
 # --- trainer -----------------------------------------------------------
@@ -304,17 +403,19 @@ class Trainer:
         self._prompt_key = prompt_key
         self.unlocked: dict | None = None
 
-    def unlock(self) -> dict:
+    def unlock(self, dataset: str | Path | None = None) -> dict:
         self.unlocked = unlock_finetune(
             self.model, key=self._key, key_file=self._key_file,
-            prompt=self._prompt_key)
+            prompt=self._prompt_key, config=self.config,
+            dataset=dataset)
         self._key = None  # never retain
         return self.unlocked
 
     def train(self, dataset: str | Path,
               eval_dataset: str | Path | None = None) -> TrainResult:
         if self.unlocked is None:
-            self.unlock()  # wrong/no key blocks here, before anything
+            # wrong/no/over-limit key blocks here, before anything
+            self.unlock(dataset)
         cfg = self.config
         try:
             import torch
@@ -593,13 +694,25 @@ def finetune(model, dataset: str | Path,
              eval_dataset: str | Path | None = None,
              key: str | None = None,
              key_file: str | Path | None = None,
-             prompt_key: bool = True, **config_kwargs) -> TrainResult:
-    """Unlock with owner key (hidden prompt/key file), then finetune."""
+             prompt_key: bool = True, dry_run: bool = False,
+             **config_kwargs):
+    """Unlock with owner/demo key (hidden prompt/key file), then finetune.
+
+    dry_run=True validates config + dataset + key permissions and
+    reports the plan without training (no backend needed).
+    """
     if config_kwargs:
         config = FinetuneConfig(**{**(config.as_dict() if config else {}),
                                    **config_kwargs})
     trainer = Trainer(model, config, key=key, key_file=key_file,
                       prompt_key=prompt_key)
+    if dry_run:
+        unlocked = trainer.unlock(dataset)
+        return {"dry_run": True, "unlocked": unlocked,
+                "dataset": detect_dataset_format(dataset),
+                "context": finetune_context(trainer.config, dataset),
+                "config": trainer.config.as_dict(),
+                "method_info": method_info(trainer.config.method)}
     return trainer.train(dataset, eval_dataset=eval_dataset)
 
 
