@@ -1,0 +1,236 @@
+#!/usr/bin/env python3
+"""Swift Engine (test) - launch .sfw models.
+
+Usage:
+  ./swift-engine model.sfw "prompt"
+  ./swift-engine model.sfw            # interactive
+  ./swift-engine model.sfw --inspect  # name/size/status only
+  ./swift-engine model.sfw --dry-run "hi"
+"""
+import argparse, hashlib, json, os, struct, sys, tempfile
+from pathlib import Path
+
+_MAGIC = b"SFWRAW01"
+_HDR = struct.Struct("<8sIIQQQQ32s32s16s")
+_CH = 1 << 20
+_MAX_MANIFEST = 64 << 20
+_ALLOWED = {
+    "adapter_model.safetensors", "adapter_config.json",
+    "model.q8.safetensors", "config.json", "generation_config.json",
+    "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+    "chat_template.jinja", "vocab.json", "merges.txt", "tokenizer.model",
+}
+_SYSTEM = "You are Swift Mini."
+
+class Invalid(Exception):
+    pass
+
+def _hash_range(f, start, length):
+    if start < 0 or length < 0:
+        raise Invalid
+    h = hashlib.sha256(); f.seek(start); left = length
+    while left:
+        c = f.read(min(_CH, left))
+        if not c:
+            raise Invalid
+        h.update(c); left -= len(c)
+    return h
+
+def _load(path):
+    """Validate a .sfw file fail-closed. Returns (manifest, size)."""
+    p = Path(path)
+    try:
+        size = p.stat().st_size
+    except OSError:
+        raise Invalid
+    if not p.is_file() or size < 128:
+        raise Invalid
+    try:
+        with open(p, "rb") as f:
+            magic, ver, flags, nfiles, ntens, moff, mlen, msha, psha, res = _HDR.unpack(f.read(128))
+            if magic != _MAGIC or ver != 1 or flags != 0 or res != b"\0" * 16:
+                raise Invalid
+            if mlen > _MAX_MANIFEST or moff < 128 or moff + mlen != size:
+                raise Invalid
+            if _hash_range(f, moff, mlen).digest() != msha:
+                raise Invalid
+            f.seek(moff)
+            def _no_dup(pairs):
+                d={}
+                for k,v in pairs:
+                    if k in d: raise Invalid
+                    d[k]=v
+                return d
+            manifest = json.loads(f.read(mlen), object_pairs_hook=_no_dup,
+                                  parse_constant=lambda x: (_ for _ in ()).throw(Invalid()))
+            if not isinstance(manifest, dict):
+                raise Invalid
+            if _hash_range(f, 128, moff - 128).digest() != psha:
+                raise Invalid
+            if manifest.get("payload_sha256") != psha.hex():
+                raise Invalid
+            if manifest.get("source_payload_bytes") != moff - 128:
+                raise Invalid
+            files = manifest.get("files"); tensors = manifest.get("tensors")
+            if not isinstance(files, list) or not isinstance(tensors, list):
+                raise Invalid
+            if nfiles != len(files) or ntens != len(tensors) or nfiles > 64 or ntens > 100000:
+                raise Invalid
+            seen = set()
+            for fe in files:
+                name = fe.get("name") if isinstance(fe, dict) else None
+                # Allowlist + basename only: no traversal, no arbitrary files.
+                if name not in _ALLOWED or name in seen:
+                    raise Invalid
+                seen.add(name)
+                off, sz = fe.get("archive_offset"), fe.get("size")
+                if not isinstance(off, int) or not isinstance(sz, int):
+                    raise Invalid
+                if off < 128 or sz < 0 or off + sz > moff:
+                    raise Invalid
+                if _hash_range(f, off, sz).hexdigest() != fe.get("sha256"):
+                    raise Invalid
+            for t in tensors:
+                if not isinstance(t, dict):
+                    raise Invalid
+                off, nb = t.get("archive_offset"), t.get("nbytes")
+                if not isinstance(off, int) or not isinstance(nb, int):
+                    raise Invalid
+                if off < 128 or nb < 0 or off + nb > moff:
+                    raise Invalid
+                if _hash_range(f, off, nb).hexdigest() != t.get("sha256"):
+                    raise Invalid
+    except Invalid:
+        raise
+    except Exception:
+        raise Invalid
+    return manifest, size
+
+def _kind(manifest):
+    k = (manifest.get("swift_mini") or {}).get("kind")
+    if k not in ("full_model_q8", "lora_adapter"):
+        raise Invalid
+    return k
+
+def _extract(path, manifest, dest):
+    dest = Path(dest); dest.mkdir(parents=True, exist_ok=True)
+    with open(path, "rb") as f:
+        for fe in manifest["files"]:
+            name = fe["name"]  # already allowlisted in _load
+            fd = os.open(dest / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as out:
+                f.seek(fe["archive_offset"]); left = fe["size"]
+                while left:
+                    c = f.read(min(_CH, left))
+                    if not c:
+                        raise Invalid
+                    out.write(c); left -= len(c)
+    return dest
+
+def _chat(model, tok, dev, prompt, max_new):
+    import torch
+    history = [{"role": "system", "content": _SYSTEM}]
+    def ask(text):
+        history.append({"role": "user", "content": text})
+        try:
+            rendered = tok.apply_chat_template(history, tokenize=False, add_generation_prompt=True, enable_thinking=False)
+        except Exception:
+            rendered = tok.apply_chat_template(history, tokenize=False, add_generation_prompt=True)
+        ids = tok(rendered, return_tensors="pt").to(dev)
+        with torch.no_grad():
+            out = model.generate(**ids, max_new_tokens=max_new, do_sample=False, pad_token_id=tok.eos_token_id)
+        reply = tok.decode(out[0][ids["input_ids"].shape[1]:], skip_special_tokens=True).strip()
+        history.append({"role": "assistant", "content": reply})
+        return reply
+    if prompt:
+        print(ask(prompt)); return 0
+    print("Swift Mini - /exit to quit")
+    while True:
+        try:
+            line = input("you> ")
+        except (EOFError, KeyboardInterrupt):
+            print(); return 0
+        if line.strip() in ("/exit", "/quit"):
+            return 0
+        if line.strip():
+            print("swift-mini>", ask(line))
+
+def _run(path, manifest, prompt, max_new):
+    kind = _kind(manifest)
+    try:
+        import torch
+        from transformers import AutoTokenizer, AutoModelForCausalLM, AutoConfig
+    except ImportError:
+        print("error: missing runtime dependencies. Install:\n  pip install torch transformers accelerate safetensors", file=sys.stderr)
+        return 3
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+    # trust_remote_code is never enabled: model files cannot execute code.
+    with tempfile.TemporaryDirectory(prefix="swift-engine-") as td:
+        try:
+            d = _extract(path, manifest, td)
+            if kind == "full_model_q8":
+                os.environ.setdefault("HF_HUB_OFFLINE", "1"); os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
+                _cfg_raw = json.loads((d / "config.json").read_text()) if (d / "config.json").exists() else {}
+                if "auto_map" in _cfg_raw:
+                    raise Invalid
+                from safetensors.torch import load_file
+                tok = AutoTokenizer.from_pretrained(str(d), trust_remote_code=False)
+                cfg = AutoConfig.from_pretrained(str(d), trust_remote_code=False)
+                model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=False)
+                model = model.to(torch.float16)
+                qd = load_file(str(d / "model.q8.safetensors"))
+                sd = {}
+                for name, t in qd.items():
+                    if name.endswith(".__q8scale"):
+                        continue
+                    sk = name + ".__q8scale"
+                    if sk in qd:
+                        flat = t.float().reshape(t.shape[0], -1)
+                        sd[name] = (flat * qd[sk][:, None]).reshape(t.shape).to(torch.float16)
+                    else:
+                        sd[name] = t.to(torch.float16)
+                model.load_state_dict(sd, strict=False); del qd, sd
+                model = model.to(dev); model.eval()
+            else:
+                try:
+                    from peft import PeftModel
+                except ImportError:
+                    print("error: this model file needs an extra package: pip install peft", file=sys.stderr)
+                    return 3
+                cfg = (manifest.get("swift_mini") or {}).get("adapter_config") or {}
+                base_id = cfg.get("base_model_name_or_path")
+                if not isinstance(base_id, str) or hashlib.sha256(base_id.encode()).hexdigest() != "e35fa484e669db0d8c24ccb86d42bd66686b61a2dadd3d83b1b6d05f7552a6ee":
+                    raise Invalid
+                (d / "adapter_config.json").write_text(json.dumps(cfg))
+                dtype = torch.float16 if dev == "cuda" else torch.float32
+                tok = AutoTokenizer.from_pretrained(base_id, trust_remote_code=False)
+                bm = AutoModelForCausalLM.from_pretrained(base_id, torch_dtype=dtype, device_map=dev, trust_remote_code=False)
+                model = PeftModel.from_pretrained(bm, str(d)).merge_and_unload(); model.eval()
+        except Invalid:
+            print("error: invalid model file", file=sys.stderr); return 2
+        except Exception:
+            print("error: could not load model", file=sys.stderr); return 4
+        return _chat(model, tok, dev, prompt, max_new)
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="swift-engine", description="Launch a .sfw model")
+    ap.add_argument("model", help="path to .sfw file")
+    ap.add_argument("prompt", nargs="*", help="prompt (omit for interactive chat)")
+    ap.add_argument("--inspect", action="store_true", help="validate and show name/size only")
+    ap.add_argument("--dry-run", action="store_true", help="validate without loading the model")
+    ap.add_argument("--max-new-tokens", type=int, default=256)
+    a = ap.parse_intermixed_args(argv)
+    if not (1 <= a.max_new_tokens <= 4096) or len(" ".join(a.prompt)) > 100000:
+        print("error: request too large", file=sys.stderr); return 2
+    try:
+        manifest, size = _load(a.model)
+        _kind(manifest)
+    except Invalid:
+        print("error: invalid model file", file=sys.stderr); return 2
+    if a.inspect or a.dry_run:
+        print(json.dumps({"name": Path(a.model).name, "size_bytes": size, "status": "OK"}, indent=2))
+        return 0
+    return _run(a.model, manifest, " ".join(a.prompt), a.max_new_tokens)
+
+if __name__ == "__main__":
+    sys.exit(main())
