@@ -1,0 +1,128 @@
+"""Internal .sfw validation/extraction. Not part of the public API."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import struct
+from pathlib import Path
+from typing import Any
+
+from .errors import InvalidModelError
+
+_MAGIC = b"SFWRAW01"
+_HDR = struct.Struct("<8sIIQQQQ32s32s16s")
+_CH = 1 << 20
+_MAX_MANIFEST = 64 << 20
+_ALLOWED = {
+    "adapter_model.safetensors", "adapter_config.json",
+    "model.q8.safetensors", "config.json", "generation_config.json",
+    "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
+    "chat_template.jinja", "vocab.json", "merges.txt", "tokenizer.model",
+}
+SYSTEM_PROMPT = "You are Swift Mini."
+
+
+def _hash_range(f, start: int, length: int):
+    if start < 0 or length < 0:
+        raise InvalidModelError("invalid model file")
+    h = hashlib.sha256()
+    f.seek(start)
+    left = length
+    while left:
+        chunk = f.read(min(_CH, left))
+        if not chunk:
+            raise InvalidModelError("invalid model file")
+        h.update(chunk)
+        left -= len(chunk)
+    return h
+
+
+def load_manifest(path: str | Path) -> tuple[dict[str, Any], int]:
+    """Validate a .sfw file fail-closed. Returns (manifest, size_bytes)."""
+    p = Path(path)
+    try:
+        size = p.stat().st_size
+        if not p.is_file() or size < 128:
+            raise InvalidModelError("invalid model file")
+        with open(p, "rb") as f:
+            magic, ver, flags, nfiles, ntens, moff, mlen, msha, psha, res = _HDR.unpack(f.read(128))
+            if magic != _MAGIC or ver != 1 or flags != 0 or res != b"\0" * 16:
+                raise InvalidModelError("invalid model file")
+            if mlen > _MAX_MANIFEST or moff < 128 or moff + mlen != size:
+                raise InvalidModelError("invalid model file")
+            if _hash_range(f, moff, mlen).digest() != msha:
+                raise InvalidModelError("invalid model file")
+            f.seek(moff)
+
+            def _no_dup(pairs):
+                d: dict[str, Any] = {}
+                for k, v in pairs:
+                    if k in d:
+                        raise InvalidModelError("invalid model file")
+                    d[k] = v
+                return d
+
+            manifest = json.loads(
+                f.read(mlen),
+                object_pairs_hook=_no_dup,
+                parse_constant=lambda x: (_ for _ in ()).throw(InvalidModelError("invalid model file")),
+            )
+            if not isinstance(manifest, dict):
+                raise InvalidModelError("invalid model file")
+            if _hash_range(f, 128, moff - 128).digest() != psha:
+                raise InvalidModelError("invalid model file")
+            if manifest.get("payload_sha256") != psha.hex():
+                raise InvalidModelError("invalid model file")
+            if manifest.get("source_payload_bytes") != moff - 128:
+                raise InvalidModelError("invalid model file")
+            files, tensors = manifest.get("files"), manifest.get("tensors")
+            if not isinstance(files, list) or not isinstance(tensors, list):
+                raise InvalidModelError("invalid model file")
+            if nfiles != len(files) or ntens != len(tensors) or nfiles > 64 or ntens > 100000:
+                raise InvalidModelError("invalid model file")
+            seen: set[str] = set()
+            for fe in files:
+                name = fe.get("name") if isinstance(fe, dict) else None
+                if name not in _ALLOWED or name in seen:
+                    raise InvalidModelError("invalid model file")
+                seen.add(name)
+                off, sz = fe.get("archive_offset"), fe.get("size")
+                if not isinstance(off, int) or not isinstance(sz, int) or off < 128 or sz < 0 or off + sz > moff:
+                    raise InvalidModelError("invalid model file")
+                if _hash_range(f, off, sz).hexdigest() != fe.get("sha256"):
+                    raise InvalidModelError("invalid model file")
+            for t in tensors:
+                if not isinstance(t, dict):
+                    raise InvalidModelError("invalid model file")
+                off, nb = t.get("archive_offset"), t.get("nbytes")
+                if not isinstance(off, int) or not isinstance(nb, int) or off < 128 or nb < 0 or off + nb > moff:
+                    raise InvalidModelError("invalid model file")
+                if _hash_range(f, off, nb).hexdigest() != t.get("sha256"):
+                    raise InvalidModelError("invalid model file")
+    except InvalidModelError:
+        raise
+    except Exception:
+        raise InvalidModelError("invalid model file") from None
+    kind = (manifest.get("swift_mini") or {}).get("kind")
+    if kind not in ("full_model_q8", "lora_adapter"):
+        raise InvalidModelError("invalid model file")
+    return manifest, size
+
+
+def extract(path: str | Path, manifest: dict[str, Any], dest: str | Path) -> Path:
+    dest = Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    with open(path, "rb") as f:
+        for fe in manifest["files"]:
+            fd = os.open(dest / fe["name"], os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as out:
+                f.seek(fe["archive_offset"])
+                left = fe["size"]
+                while left:
+                    chunk = f.read(min(_CH, left))
+                    if not chunk:
+                        raise InvalidModelError("invalid model file")
+                    out.write(chunk)
+                    left -= len(chunk)
+    return dest
