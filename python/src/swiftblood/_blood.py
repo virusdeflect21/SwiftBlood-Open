@@ -257,7 +257,7 @@ def _check_idents(node, known: set[str]) -> None:
                 _check_idents(c, known)
 
 
-_MODULES = ["engine", "memory", "prefill", "decode", "exactness", "streamsplice", "pulsecommit"]
+_MODULES = ["engine", "memory", "prefill", "decode", "exactness", "pulsecommit"]
 _cache: dict[str, BloodModule] | None = None
 
 
@@ -289,7 +289,6 @@ def policy() -> dict[str, Any]:
         "decode_target_tps": m["decode"].consts["TARGET_TPS"],
         "vram_budget_bytes": m["exactness"].consts["VRAM_BUDGET_BYTES"],
         "ram_budget_bytes": m["exactness"].consts["RAM_BUDGET_BYTES"],
-        "splice_repair_tokens": m["streamsplice"].call("repair_tokens", 8192),
         "pulse_gamma_default": m["pulsecommit"].consts["DEFAULT_GAMMA"],
         "modules": sorted(m),
     }

@@ -281,7 +281,7 @@ control.
 ## Blood core
 
 Core policy logic is written in Blood (`src/swiftblood/blood/*.blood`:
-engine, memory, prefill, decode, exactness, streamsplice, pulsecommit).
+engine, memory, prefill, decode, exactness, pulsecommit).
 Python is the thin host: Blood interpreter/checker, `.sfw` validation,
 GPU/device handling, and runtime adapters. Inspect policy with
 `Engine().policy()`.

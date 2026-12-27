@@ -14,7 +14,7 @@ class TestBloodCore(unittest.TestCase):
         mods = load_modules()
         self.assertEqual(
             sorted(mods),
-            ["decode", "engine", "exactness", "memory", "prefill", "pulsecommit", "streamsplice"],
+            ["decode", "engine", "exactness", "memory", "prefill", "pulsecommit"],
         )
         for mod in mods.values():
             self.assertTrue(mod.consts)
@@ -31,7 +31,6 @@ class TestBloodCore(unittest.TestCase):
         self.assertEqual(m["memory"].call("tier_for_age_tokens", 100), 1)
         self.assertTrue(m["exactness"].call("fits_vram", 1_759_141_376, 61_767_680, 32_621_056))
         self.assertFalse(m["exactness"].call("promotion_allowed", 1, 4, False))
-        self.assertTrue(m["streamsplice"].call("splice_worth_it", 24, 6))
         self.assertEqual(m["pulsecommit"].call("gamma_for_alpha", 850), 6)
         self.assertEqual(m["pulsecommit"].call("commit_len", 4, 2), 2)
         self.assertEqual(m["engine"].call("backend_code", 1, False), -1)

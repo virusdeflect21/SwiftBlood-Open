@@ -6,7 +6,6 @@ rm -rf cli/stage && mkdir -p cli/stage dist
 cp -r ~/workspace/swiftblood-python-push/python/src/swiftblood cli/stage/
 find cli/stage -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
 cp cli/app.py cli/stage/__main__.py
-cp cli/channel_engine.py cli/stage/channel_engine.py
 cp cli/chat.blood cli/stage/swiftblood/blood/chat.blood 2>/dev/null || true
 python3 -m zipapp cli/stage -p "/usr/bin/env python3" -o dist/swiftblood-chat
 chmod +x dist/swiftblood-chat
