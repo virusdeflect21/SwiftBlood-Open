@@ -6,6 +6,7 @@ rm -rf cli/stage && mkdir -p cli/stage dist
 cp -r ~/workspace/swiftblood-python-push/python/src/swiftblood cli/stage/
 find cli/stage -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null || true
 cp cli/app.py cli/stage/__main__.py
+cp cli/channel_engine.py cli/stage/channel_engine.py
 cp cli/chat.blood cli/stage/swiftblood/blood/chat.blood 2>/dev/null || true
 python3 -m zipapp cli/stage -p "/usr/bin/env python3" -o dist/swiftblood-chat
 chmod +x dist/swiftblood-chat
@@ -25,7 +26,7 @@ if [ -n "${ANDROID_HOME:-}" ]; then
   AJ="$ANDROID_HOME/platforms/android-34/android.jar"
   rm -rf android/build && mkdir -p android/build/classes android/build/dex
   javac -parameters --release 8 -cp "$AJ" -d android/build/classes \
-    android/src/com/swiftblood/chat/MainActivity.java
+    $(find android/src -name '*.java')
   "$BT/d8" --min-api 26 --lib "$AJ" --output android/build/dex \
     $(find android/build/classes -name '*.class')
   "$BT/aapt2" link -o android/build/unsigned.apk -I "$AJ" \

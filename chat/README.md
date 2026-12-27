@@ -1,6 +1,8 @@
 # SwiftBlood Chat — Android APK + Terminal CLI (chat-only)
 
 Chat-only builds: **model load · chat · streaming · settings · performance**.
+Supports `.sfw` models and **OG Channel `SW1CHF01`** checkpoints
+(literal-byte generation, state checkpoint, 15M search windows).
 No finetune / key / quantize UI in these builds.
 
 ## Artifacts (dist/)
@@ -21,6 +23,8 @@ swiftblood-chat model.sfw            # chat (streaming)
 swiftblood-chat model.sfw --inspect  # validate + performance report
 swiftblood-chat model.sfw --backend hf --device cuda --static-cache --int8
 swiftblood-chat --gpu-info
+swiftblood-chat model.f32 --prompt "hello" --max-tokens 72   # OG Channel
+swiftblood-chat model.f32 --corpus corpus.txt --state state.bin --prompt "?" 
 # in chat: /settings /set max_tokens=512 /perf /clear /quit
 ```
 
@@ -36,9 +40,13 @@ Blood decisions.
   `--backend hf` (install `swiftblood[hf]`, CUDA torch for GPU) runs
   the explicit legacy runtime with static-cache/int8 options — the
   measured T4 path (57.5 tok/s int8+static, 65 suffix-copy).
-- Android validates/loads models at full streamed speed with bounded
-  RAM and reports device capability; on-device generation waits for
-  the native runtime (Vulkan/CPU) build.
+- Android validates/loads .sfw at full streamed speed with bounded RAM;
+  .sfw generation waits for the native runtime build. **OG Channel
+  SW1CHF01 generates on-device now** (host float runtime, Java; CLI
+  Python/numpy), state checkpoint persisted, corpus search windows
+  presented sequentially. Real OG weights are not bundled (synthetic
+  checkpoint tests; pinned golden gate pending) and the host runtime
+  is not yet golden-bit-exact vs the Blood CPU route -- labelled.
 - APK is debug-signed for sideloading; Play release needs a release
   keystore.
 
