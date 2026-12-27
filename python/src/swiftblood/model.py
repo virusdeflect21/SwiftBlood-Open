@@ -153,11 +153,16 @@ class Model:
         if not manifest.get("keygate"):
             raise ActionBlockedError(
                 f"{action} is blocked: owner key proof required")
+        att = manifest.get("quantization") or {}
+        expected = (att.get("source_payload_sha256")
+                    if att and not att.get("signed")
+                    else manifest["payload_sha256"])
         result = _verify.verify_action_proof(
             manifest["keygate"], action, proof,
-            expected_weights_sha256=manifest["payload_sha256"],
+            expected_weights_sha256=expected,
             expected_key_id=self._expected_key_id,
             revocations=self._revocations,
+            challenge_weights_sha256=manifest["payload_sha256"],
         )
         nonce = result["nonce_hex"]
         if nonce in self._used_nonces:

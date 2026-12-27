@@ -278,6 +278,7 @@ def verify_action_proof(
     expected_weights_sha256: str | None = None,
     expected_key_id: str | None = None,
     revocations: Iterable[str] | None = None,
+    challenge_weights_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Allow launch-class actions; block finetune-class without key proof.
 
@@ -304,7 +305,9 @@ def verify_action_proof(
     ):
         raise ActionBlockedError(f"{action} is blocked: malformed proof")
     challenge = action_challenge(
-        action, info["key_id"], info["weights_sha256"], proof["nonce_hex"])
+        action, info["key_id"],
+        challenge_weights_sha256 or info["weights_sha256"],
+        proof["nonce_hex"])
     pub = bytes.fromhex(package["manifest"]["public_key_hex"])
     sig = bytes.fromhex(proof["challenge_sig_hex"])
     if not ed25519_verify(pub, _canon(challenge), sig):

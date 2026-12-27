@@ -24,7 +24,14 @@ def _finetune_main(argv: list[str]) -> int:
     ap.add_argument("--key-file", help="key .txt path (else hidden prompt)")
     ap.add_argument("--expected-key-id", help="pin signer key_id")
     ap.add_argument("--output-dir", default="swiftblood-finetune")
-    ap.add_argument("--method", default="lora", choices=["lora", "full"])
+    ap.add_argument("--method", default="lora",
+                    choices=["sft", "full", "continued-pretrain",
+                             "instruction", "curriculum", "lora", "adapter",
+                             "prefix-tuning", "prompt-tuning", "ia3",
+                             "dora", "vera", "moe-expert", "dpo", "orpo",
+                             "kto", "ipo", "ppo", "grpo", "rlhf", "rlaif",
+                             "distillation", "neftune", "qlora"],
+                    help="qlora/sub-Q8 rejected per Q8 floor")
     ap.add_argument("--lr", type=float, default=1e-4, dest="learning_rate")
     ap.add_argument("--epochs", type=float, default=1.0)
     ap.add_argument("--max-steps", type=int, default=-1)
@@ -60,6 +67,12 @@ def _finetune_main(argv: list[str]) -> int:
                     choices=["fp32", "fp16", "bf16"])
     ap.add_argument("--device", help="cuda or cpu (default auto)")
     ap.add_argument("--gradient-checkpointing", action="store_true")
+    ap.add_argument("--beta", type=float, default=0.1)
+    ap.add_argument("--teacher-model")
+    ap.add_argument("--reward-model")
+    ap.add_argument("--neftune-alpha", type=float, default=0.0)
+    ap.add_argument("--packing", action="store_true")
+    ap.add_argument("--mask-prompt", action="store_true")
     a = ap.parse_args(argv)
     from .training import FinetuneConfig
 
@@ -81,6 +94,9 @@ def _finetune_main(argv: list[str]) -> int:
                              if a.lora_target_modules else "all-linear"),
         precision=a.precision, device=a.device,
         gradient_checkpointing=a.gradient_checkpointing,
+        beta=a.beta, teacher_model=a.teacher_model,
+        reward_model=a.reward_model, neftune_alpha=a.neftune_alpha,
+        packing=a.packing, mask_prompt=a.mask_prompt,
     )
     model = Model(a.model, expected_key_id=a.expected_key_id,
                   require_signature=True)
@@ -95,11 +111,51 @@ def _finetune_main(argv: list[str]) -> int:
     return 0
 
 
+def _quantize_main(argv: list[str]) -> int:
+    """swiftblood quantize in.sfw out.sfw --bits 8 (non-gated).
+
+    Default Q8; Q4/Q5/Q6 by user choice with intelligence-loss
+    warning. Same key_id/public key/owner blob/permissions carried;
+    finetune remains gated by the same key. --size-options reports
+    size/intelligence tradeoffs without modifying anything.
+    """
+    ap = argparse.ArgumentParser(prog="swiftblood quantize")
+    ap.add_argument("input")
+    ap.add_argument("output", nargs="?")
+    ap.add_argument("--bits", type=int, default=8,
+                    choices=[4, 5, 6, 8, 16])
+    ap.add_argument("--key-file", help="optional owner key to re-sign "
+                    "quantized manifest under same key_id")
+    ap.add_argument("--size-options", action="store_true")
+    ap.add_argument("--compress", choices=["zstd", "lzma", "gzip"],
+                    help="lossless container compression instead")
+    a = ap.parse_args(argv)
+    from .quantize import compress_container, quantize_file, quantize_sfw, size_options
+    if a.size_options:
+        print(json.dumps(size_options(a.input), indent=2))
+        return 0
+    if not a.output:
+        ap.error("output required unless --size-options")
+    if a.compress:
+        result = compress_container(a.input, a.output, a.compress)
+    elif a.input.endswith(".sfw"):
+        result = quantize_sfw(a.input, a.output, bits=a.bits,
+                              key_file=a.key_file)
+    else:
+        result = quantize_file(a.input, a.output, bits=a.bits)
+    if result.get("warning"):
+        print(f"warning: {result['warning']}", file=sys.stderr)
+    print(json.dumps(result, indent=2))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
         if argv and argv[0] == "finetune":
             return _finetune_main(argv[1:])
+        if argv and argv[0] == "quantize":
+            return _quantize_main(argv[1:])
         ap = argparse.ArgumentParser(prog="swiftblood",
                                      description="Launch a .sfw model")
         ap.add_argument("model", help="path to .sfw file")

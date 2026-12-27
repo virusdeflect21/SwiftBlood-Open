@@ -17,7 +17,9 @@ _CH = 1 << 20
 _MAX_MANIFEST = 64 << 20
 _ALLOWED = {
     "adapter_model.safetensors", "adapter_config.json",
-    "model.q8.safetensors", "config.json", "generation_config.json",
+    "model.q8.safetensors", "model.q4.safetensors", "model.q5.safetensors",
+    "model.q6.safetensors", "model.q16.safetensors",
+    "config.json", "generation_config.json",
     "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json",
     "chat_template.jinja", "vocab.json", "merges.txt", "tokenizer.model",
 }
@@ -135,7 +137,8 @@ def load_manifest(
     except Exception:
         raise InvalidModelError("invalid model file") from None
     kind = (manifest.get("swift_mini") or {}).get("kind")
-    if kind not in ("full_model_q8", "lora_adapter"):
+    if kind not in ("full_model_q8", "full_model_q4", "full_model_q5",
+                    "full_model_q6", "full_model_q16", "lora_adapter"):
         raise InvalidModelError("invalid model file")
     # Encrypted owner blob: presence/structure only, never decrypted here.
     _verify.owner_blob_metadata(manifest.get("owner_blob"))
@@ -145,12 +148,34 @@ def load_manifest(
             raise SignatureError("model file is not signed")
     else:
         # Verify-only: signature + bound SHA-256 == payload hash.
-        _verify.verify_signed_package(
-            keygate,
-            expected_weights_sha256=manifest["payload_sha256"],
-            expected_key_id=expected_key_id,
-            revocations=revocations,
-        )
+        # Quantized packages preserve key identity via attestation:
+        # original signature binds source payload, attestation links
+        # source -> quantized payload under the same key_id.
+        att = manifest.get("quantization")
+        if att and not att.get("signed") and \
+                keygate["manifest"].get("weights_sha256") != \
+                manifest["payload_sha256"]:
+            if att.get("quantized_payload_sha256") != \
+                    manifest["payload_sha256"]:
+                raise SignatureError("quantization attestation mismatch")
+            if att.get("source_payload_sha256") != \
+                    keygate["manifest"].get("weights_sha256"):
+                raise SignatureError("quantization attestation mismatch")
+            if att.get("key_id") != keygate["manifest"].get("key_id"):
+                raise SignatureError("quantization key_id mismatch")
+            _verify.verify_signed_package(
+                keygate,
+                expected_weights_sha256=att["source_payload_sha256"],
+                expected_key_id=expected_key_id,
+                revocations=revocations,
+            )
+        else:
+            _verify.verify_signed_package(
+                keygate,
+                expected_weights_sha256=manifest["payload_sha256"],
+                expected_key_id=expected_key_id,
+                revocations=revocations,
+            )
     return manifest, size
 
 

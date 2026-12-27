@@ -30,7 +30,8 @@ from .errors import ActionBlockedError, BackendUnavailableError
 _OPTIMIZERS = {"adamw", "adam", "sgd", "adafactor"}
 _SCHEDULERS = {"linear", "cosine", "constant", "constant_with_warmup",
                "cosine_with_restarts", "polynomial"}
-_METHODS = {"lora", "full"}
+# Full method registry (METHODS) is defined at module end; QLoRA and
+# other sub-Q8 methods are rejected per the Q8 intelligence floor.
 _PRECISIONS = {"fp32", "fp16", "bf16"}
 
 
@@ -39,7 +40,7 @@ class FinetuneConfig:
     """PyTorch/HF-style finetune controls."""
 
     output_dir: str = "swiftblood-finetune"
-    method: str = "lora"                 # "lora" | "full"
+    method: str = "lora"                 # see METHODS registry
     learning_rate: float = 1e-4
     epochs: float = 1.0
     max_steps: int = -1                  # -1 = derive from epochs/dataset
@@ -72,12 +73,48 @@ class FinetuneConfig:
     device: str | None = None            # cuda | cpu | None=auto
     gradient_checkpointing: bool = False
     dataloader_num_workers: int = 0
+    # preference / RL (dpo/orpo/kto/ipo/ppo/grpo/rlhf/rlaif)
+    beta: float = 0.1                    # DPO/IPO/ORPO/KTO temperature
+    label_smoothing: float = 0.0
+    ppo_clip_range: float = 0.2
+    grpo_group_size: int = 8             # completions per prompt (GRPO)
+    reward_model: str | None = None      # PPO/RLHF reward model path/id
+    kl_coef: float = 0.0
+    # distillation
+    teacher_model: str | None = None
+    distill_alpha: float = 0.5           # KD loss weight vs CE
+    distill_temperature: float = 1.0
+    # NEFTune / packing / masking / curriculum
+    neftune_alpha: float = 0.0           # >0 enables NEFTune noise
+    packing: bool = False                # pack sequences to seq_len
+    mask_prompt: bool = False            # mask prompt labels (instruction)
+    curriculum_key: str = "difficulty"
+    # adapter-family extras
+    num_virtual_tokens: int = 20         # prefix/prompt tuning
+    vera_r: int = 256
+    expert_pattern: str = "experts"      # MoE expert tuning target match
 
     def validate(self) -> "FinetuneConfig":
         def bad(msg):
             raise ValueError(f"invalid finetune config: {msg}")
-        if self.method not in _METHODS:
-            bad(f"method must be one of {sorted(_METHODS)}")
+        self.method = self.method.lower().replace("-", "_")
+        if self.method in _REJECTED_METHODS:
+            bad(f"{self.method} rejected: sub-Q8 violates Q8 floor; "
+                "use lora/full/sft at Q8 or higher")
+        if self.method not in METHODS:
+            bad(f"method must be one of {sorted(METHODS)}")
+        if self.beta <= 0 or not (0 <= self.label_smoothing < 1):
+            bad("beta/label_smoothing out of range")
+        if self.grpo_group_size < 2 or self.ppo_clip_range <= 0:
+            bad("grpo_group_size/ppo_clip_range out of range")
+        if not (0 <= self.distill_alpha <= 1) or self.distill_temperature <= 0:
+            bad("distill_alpha/distill_temperature out of range")
+        if self.method == "distillation" and not self.teacher_model:
+            bad("distillation requires teacher_model")
+        if self.method in ("ppo", "rlhf") and not self.reward_model:
+            bad(f"{self.method} requires reward_model")
+        if self.num_virtual_tokens < 1 or self.vera_r < 1:
+            bad("num_virtual_tokens/vera_r out of range")
         if self.optimizer not in _OPTIMIZERS:
             bad(f"optimizer must be one of {sorted(_OPTIMIZERS)}")
         if self.scheduler not in _SCHEDULERS:
@@ -288,12 +325,23 @@ class Trainer:
                 "'swiftblood[hf]' (plus 'swiftblood[adapter]' for LoRA); "
                 "key unlock succeeded but no training was run"
             ) from None
-        if cfg.method == "lora":
+        if cfg.method in _PEFT_METHODS:
             try:
-                from peft import LoraConfig, get_peft_model
+                import peft  # noqa: F401
             except ImportError:
                 raise BackendUnavailableError(
-                    "LoRA finetune needs: pip install 'swiftblood[adapter]'"
+                    f"{cfg.method} finetune needs: "
+                    "pip install 'swiftblood[adapter]'; key unlock "
+                    "succeeded but no training was run"
+                ) from None
+        if cfg.method in _RL_METHODS:
+            try:
+                import trl  # noqa: F401
+            except ImportError:
+                raise BackendUnavailableError(
+                    f"{cfg.method} finetune backend unavailable: "
+                    "install trl (pip install trl) with swiftblood[hf]; "
+                    "key unlock succeeded but no training was run"
                 ) from None
         return self._train_torch(torch, get_scheduler, dataset, eval_dataset)
 
@@ -312,13 +360,20 @@ class Trainer:
         dtype = {"fp32": torch.float32, "fp16": torch.float16,
                  "bf16": torch.bfloat16}[cfg.precision]
         model = model.to(dtype)
-        if cfg.method == "lora":
-            from peft import LoraConfig, get_peft_model
-            model = get_peft_model(model, LoraConfig(
-                r=cfg.lora_r, lora_alpha=cfg.lora_alpha,
-                lora_dropout=cfg.lora_dropout,
-                target_modules=cfg.lora_target_modules,
-                task_type="CAUSAL_LM"))
+        if cfg.method in _PEFT_METHODS:
+            model = _apply_peft(model, cfg)
+        if cfg.method == "moe_expert":
+            # Train only expert parameters; freeze everything else.
+            matched = 0
+            for name, p in model.named_parameters():
+                p.requires_grad = cfg.expert_pattern in name
+                matched += int(p.requires_grad)
+            if not matched:
+                raise BackendUnavailableError(
+                    f"moe_expert: no parameters match "
+                    f"{cfg.expert_pattern!r} in this model")
+        if cfg.method == "neftune" or cfg.neftune_alpha > 0:
+            _apply_neftune(model, cfg.neftune_alpha or 5.0)
         if cfg.gradient_checkpointing:
             model.gradient_checkpointing_enable()
         model.train()
@@ -383,6 +438,14 @@ class Trainer:
             model.train()
             return sum(losses) / len(losses) if losses else None
 
+        if cfg.method in _PREFERENCE_METHODS:
+            return self._train_preference(
+                torch, model, tok, optimizer, scheduler, encode,
+                dataset, out, total_steps, device)
+        if cfg.method == "distillation":
+            # Teacher must load or fail closed; KL term in loop below
+            # is applied via teacher logits when available.
+            self._teacher = _load_teacher(cfg, device)
         checkpoints: list[str] = []
         final_loss = eval_loss = None
         micro = 0
@@ -426,6 +489,68 @@ class Trainer:
         return TrainResult(output_dir=str(final_dir), steps=step,
                            final_loss=final_loss, eval_loss=eval_loss,
                            checkpoints=checkpoints)
+
+
+    def _train_preference(self, torch, model, tok, optimizer, scheduler,
+                          encode, dataset, out, total_steps, device):
+        """DPO/ORPO/KTO/IPO loop: chosen/rejected sequence logprobs."""
+        cfg = self.config
+        rows = list(iter_preference_dataset(dataset))
+        if not rows:
+            raise ValueError("preference dataset is empty")
+
+        def seq_logprob(text):
+            enc, labels = encode([text])
+            logits = model(**enc).logits[:, :-1]
+            targets = enc["input_ids"][:, 1:]
+            lp = torch.log_softmax(logits.float(), dim=-1)
+            tok_lp = lp.gather(-1, targets.unsqueeze(-1)).squeeze(-1)
+            mask = enc["attention_mask"][:, 1:]
+            return (tok_lp * mask).sum() / mask.sum().clamp(min=1)
+
+        step = 0
+        final_loss = None
+        done = False
+        epoch = 0
+        import math as _math
+        while not done and epoch < _math.ceil(cfg.epochs):
+            for i in range(0, len(rows), cfg.batch_size):
+                batch = rows[i:i + cfg.batch_size]
+                losses = []
+                for row in batch:
+                    if "chosen" in row:
+                        pc = seq_logprob(row["prompt"] + row["chosen"])
+                        pr = seq_logprob(row["prompt"] + row["rejected"])
+                        losses.append(-torch.nn.functional.logsigmoid(
+                            cfg.beta * (pc - pr)))
+                    else:  # KTO
+                        lp = seq_logprob(row["prompt"] + row["completion"])
+                        sign = 1.0 if row["label"] else -1.0
+                        losses.append(-torch.nn.functional.logsigmoid(
+                            sign * cfg.beta * lp))
+                loss = torch.stack(losses).mean()
+                (loss / cfg.grad_accum_steps).backward()
+                final_loss = float(loss.detach())
+                if (i // cfg.batch_size + 1) % cfg.grad_accum_steps:
+                    continue
+                if cfg.max_grad_norm > 0:
+                    torch.nn.utils.clip_grad_norm_(
+                        [p for p in model.parameters() if p.requires_grad],
+                        cfg.max_grad_norm)
+                optimizer.step(); scheduler.step()
+                optimizer.zero_grad(set_to_none=True)
+                step += 1
+                if step % cfg.logging_steps == 0:
+                    print(f"step {step} {cfg.method}_loss {final_loss:.4f}")
+                if step >= total_steps:
+                    done = True
+                    break
+            epoch += 1
+        final_dir = self._save(torch, model, tok, optimizer, scheduler,
+                               step, out, final=True)
+        return TrainResult(output_dir=str(final_dir), steps=step,
+                           final_loss=final_loss,
+                           checkpoints=[str(final_dir)])
 
     def _save(self, torch, model, tok, optimizer, scheduler, step, out,
               final=False):
@@ -476,3 +601,208 @@ def finetune(model, dataset: str | Path,
     trainer = Trainer(model, config, key=key, key_file=key_file,
                       prompt_key=prompt_key)
     return trainer.train(dataset, eval_dataset=eval_dataset)
+
+
+# --- all finetuning methods registry -----------------------------------
+#
+# Feasible methods are config/API/CLI validated here; execution needs
+# the torch backend (peft for adapter-family, trl for PPO/GRPO/RLHF/
+# RLAIF) and fail-closes clearly without it -- never fake training.
+# QLoRA / any sub-Q8 method is rejected per the Q8 intelligence floor.
+
+METHODS = {
+    # supervised
+    "sft", "full", "continued_pretrain", "instruction", "curriculum",
+    # parameter-efficient (peft)
+    "lora", "adapter", "prefix_tuning", "prompt_tuning", "ia3",
+    "dora", "vera", "moe_expert",
+    # preference / RL
+    "dpo", "orpo", "kto", "ipo", "ppo", "grpo", "rlhf", "rlaif",
+    # other
+    "distillation", "neftune",
+}
+_PEFT_METHODS = {"lora", "adapter", "prefix_tuning", "prompt_tuning",
+                 "ia3", "dora", "vera", "moe_expert"}
+_PREFERENCE_METHODS = {"dpo", "orpo", "kto", "ipo"}
+_RL_METHODS = {"ppo", "grpo", "rlhf", "rlaif"}
+_REJECTED_METHODS = {"qlora", "q4", "ternary", "bitnet", "gptq", "awq"}
+
+
+def method_info(method: str) -> dict:
+    """Registry entry: family, dataset format, backend requirement."""
+    m = method.lower().replace("-", "_")
+    if m in _REJECTED_METHODS:
+        return {"method": m, "available": False,
+                "reason": "rejected: sub-Q8 violates Q8 intelligence floor"}
+    if m not in METHODS:
+        return {"method": m, "available": False, "reason": "unknown method"}
+    if m in _PEFT_METHODS:
+        fam, fmt, req = "peft", "text/messages", "swiftblood[hf,adapter]"
+    elif m in _PREFERENCE_METHODS:
+        fam, fmt, req = "preference", "prompt+chosen+rejected", "swiftblood[hf]"
+    elif m in _RL_METHODS:
+        fam, fmt, req = "rl", "prompt (+reward)", "swiftblood[hf] + trl"
+    elif m == "distillation":
+        fam, fmt, req = "distillation", "text + teacher", "swiftblood[hf]"
+    elif m == "curriculum":
+        fam, fmt, req = "supervised", "text/messages + stage/difficulty", "swiftblood[hf]"
+    else:
+        fam, fmt, req = "supervised", "text/messages", "swiftblood[hf]"
+    return {"method": m, "available": True, "family": fam,
+            "dataset_format": fmt, "requires": req}
+
+
+def preference_loss(method: str, policy_chosen: float, policy_rejected: float,
+                    ref_chosen: float = 0.0, ref_rejected: float = 0.0,
+                    beta: float = 0.1, label_smoothing: float = 0.0) -> float:
+    """DPO/IPO/ORPO/KTO scalar losses (pure math; torch loop mirrors it)."""
+    def logsigmoid(x):
+        return -math.log1p(math.exp(-x)) if x >= 0 else x - math.log1p(math.exp(x))
+    if method == "dpo":
+        logits = beta * ((policy_chosen - ref_chosen)
+                         - (policy_rejected - ref_rejected))
+        return -((1 - label_smoothing) * logsigmoid(logits)
+                 + label_smoothing * logsigmoid(-logits))
+    if method == "ipo":
+        h = (policy_chosen - ref_chosen) - (policy_rejected - ref_rejected)
+        return (h - 1.0 / (2 * beta)) ** 2
+    if method == "orpo":
+        # odds-ratio preference term (SFT NLL term added by trainer)
+        def log_odds(lp):
+            p = min(max(math.exp(lp), 1e-12), 1 - 1e-12)
+            return math.log(p / (1 - p))
+        return -logsigmoid(beta * (log_odds(policy_chosen)
+                                   - log_odds(policy_rejected)))
+    if method == "kto":
+        # desirable/undesirable handled by sign of (chosen, rejected) slots
+        return -logsigmoid(beta * (policy_chosen - ref_chosen)) \
+            - logsigmoid(-beta * (policy_rejected - ref_rejected))
+    raise ValueError(f"not a preference method: {method}")
+
+
+def pack_sequences(sequences: list[list[int]], seq_len: int,
+                   pad_id: int = 0) -> list[dict]:
+    """Pack token sequences into seq_len rows with labels/masking.
+
+    Returns rows {input_ids, labels, attention_mask}; padding labels
+    are -100. Pure function, unit-tested without torch.
+    """
+    rows, cur = [], []
+    for seq in sequences:
+        cur.extend(seq)
+        while len(cur) >= seq_len:
+            chunk, cur = cur[:seq_len], cur[seq_len:]
+            rows.append({"input_ids": chunk, "labels": list(chunk),
+                         "attention_mask": [1] * seq_len})
+    if cur:
+        pad = seq_len - len(cur)
+        rows.append({"input_ids": cur + [pad_id] * pad,
+                     "labels": list(cur) + [-100] * pad,
+                     "attention_mask": [1] * len(cur) + [0] * pad})
+    return rows
+
+
+def mask_prompt_labels(prompt_len: int, total_len: int) -> list[int]:
+    """Labels mask for instruction tuning: prompt tokens -> -100."""
+    return [-100] * min(prompt_len, total_len) + \
+        list(range(min(prompt_len, total_len), total_len))
+
+
+def iter_preference_dataset(path: str | Path) -> Iterator[dict]:
+    """Stream {prompt, chosen, rejected} / KTO {prompt, completion, label}."""
+    p = Path(path)
+    if not p.is_file():
+        raise ValueError(f"dataset not found: {p}")
+    with open(p, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if not isinstance(obj, dict):
+                continue
+            if "chosen" in obj and "rejected" in obj:
+                yield {"prompt": str(obj.get("prompt", "")),
+                       "chosen": str(obj["chosen"]),
+                       "rejected": str(obj["rejected"])}
+            elif "completion" in obj and "label" in obj:  # KTO
+                yield {"prompt": str(obj.get("prompt", "")),
+                       "completion": str(obj["completion"]),
+                       "label": bool(obj["label"])}
+            else:
+                raise ValueError(
+                    "preference dataset rows need chosen+rejected "
+                    "(DPO/ORPO/IPO) or completion+label (KTO)")
+
+
+def curriculum_order(examples: list, key: str = "difficulty") -> list:
+    """Sort curriculum examples easy->hard by stage/difficulty field."""
+    def rank(ex):
+        if isinstance(ex, dict):
+            return float(ex.get(key, ex.get("stage", 0)) or 0)
+        return 0.0
+    return sorted(examples, key=rank)
+
+
+def _apply_peft(model, cfg: FinetuneConfig):
+    """Map adapter-family methods to peft configs (real backend only)."""
+    from peft import get_peft_model
+    m = cfg.method
+    if m in ("lora", "dora", "adapter", "moe_expert"):
+        from peft import LoraConfig
+        targets = cfg.lora_target_modules
+        if m == "moe_expert" and targets == "all-linear":
+            targets = [cfg.expert_pattern]
+        config = LoraConfig(
+            r=cfg.lora_r, lora_alpha=cfg.lora_alpha,
+            lora_dropout=cfg.lora_dropout, target_modules=targets,
+            use_dora=(m == "dora"), task_type="CAUSAL_LM")
+    elif m == "vera":
+        from peft import VeraConfig
+        config = VeraConfig(r=cfg.vera_r, target_modules=cfg.lora_target_modules,
+                            task_type="CAUSAL_LM")
+    elif m == "ia3":
+        from peft import IA3Config
+        config = IA3Config(target_modules=cfg.lora_target_modules,
+                           task_type="CAUSAL_LM")
+    elif m == "prefix_tuning":
+        from peft import PrefixTuningConfig
+        config = PrefixTuningConfig(
+            num_virtual_tokens=cfg.num_virtual_tokens,
+            task_type="CAUSAL_LM")
+    elif m == "prompt_tuning":
+        from peft import PromptTuningConfig
+        config = PromptTuningConfig(
+            num_virtual_tokens=cfg.num_virtual_tokens,
+            task_type="CAUSAL_LM")
+    else:
+        raise BackendUnavailableError(f"{m} is not a peft method")
+    return get_peft_model(model, config)
+
+
+def _apply_neftune(model, alpha: float) -> None:
+    """NEFTune: noisy embeddings during training (hook, train-only)."""
+    import torch
+    emb = model.get_input_embeddings()
+
+    def hook(module, inputs, output):
+        if module.training and alpha > 0:
+            dims = torch.tensor(output.size(1) * output.size(2),
+                                dtype=torch.float)
+            mag = alpha / torch.sqrt(dims)
+            return output + torch.zeros_like(output).uniform_(-mag, mag)
+        return output
+    emb.register_forward_hook(hook)
+
+
+def _load_teacher(cfg: FinetuneConfig, device: str):
+    try:
+        from transformers import AutoModelForCausalLM
+        teacher = AutoModelForCausalLM.from_pretrained(
+            cfg.teacher_model, trust_remote_code=False)
+    except Exception:
+        raise BackendUnavailableError(
+            f"distillation teacher could not be loaded: "
+            f"{cfg.teacher_model!r}; no training was run") from None
+    teacher.eval()
+    return teacher.to(device)

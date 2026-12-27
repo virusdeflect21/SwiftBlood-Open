@@ -20,10 +20,21 @@ from .errors import (
     SwiftBloodError,
 )
 from .model import Engine, Model
-from .training import FinetuneConfig, Trainer, TrainResult, finetune, iter_dataset
+from .quantize import compress_container, inspect_weights, quantize_file, quantize_sfw, size_options
+from .training import (
+    METHODS,
+    FinetuneConfig,
+    Trainer,
+    TrainResult,
+    finetune,
+    iter_dataset,
+    iter_preference_dataset,
+    method_info,
+    preference_loss,
+)
 from .types import GenerationResult, ModelInfo, Stats
 
-__version__ = "0.4.0"
+__version__ = "0.5.0"
 __all__ = [
     "Engine",
     "Model",
@@ -36,6 +47,15 @@ __all__ = [
     "TrainResult",
     "finetune",
     "iter_dataset",
+    "METHODS",
+    "method_info",
+    "preference_loss",
+    "iter_preference_dataset",
+    "quantize_file",
+    "quantize_sfw",
+    "inspect_weights",
+    "size_options",
+    "compress_container",
     "SwiftBloodError",
     "InvalidModelError",
     "SignatureError",

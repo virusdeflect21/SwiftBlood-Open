@@ -138,6 +138,37 @@ Training is real or it does not run: install `swiftblood[hf]` (plus
 `swiftblood[adapter]` for LoRA) or finetune fail-closes with a clear
 backend-unavailable error after key unlock -- never fake training.
 
+### Finetune methods
+
+All feasible methods via `--method` / `FinetuneConfig(method=...)`:
+`sft`, `full`, `continued-pretrain`, `instruction`, `curriculum`,
+`lora`, `adapter`, `prefix-tuning`, `prompt-tuning`, `ia3`, `dora`,
+`vera`, `moe-expert`, `dpo`, `orpo`, `kto`, `ipo`, `ppo`, `grpo`,
+`rlhf`, `rlaif`, `distillation`, `neftune` (plus `packing`,
+`mask_prompt`, `neftune_alpha` options). Preference datasets are
+`{"prompt", "chosen", "rejected"}` (KTO: `completion`+`label`).
+QLoRA/sub-Q8 training methods are rejected per the Q8 floor.
+Adapter-family needs `swiftblood[adapter]`, PPO/GRPO/RLHF/RLAIF need
+`trl`; missing backends fail closed, never fake training.
+
+### Quantization (non-gated) and size reduction
+
+```bash
+swiftblood quantize model.sfw model-q8.sfw --bits 8     # default Q8
+swiftblood quantize model.sfw model-q4.sfw --bits 4     # warning: loss
+swiftblood quantize model.sfw --size-options            # tradeoff report
+swiftblood quantize model.sfw model.sfw.zst --compress zstd
+```
+
+Q4/Q5/Q6/Q8/Q8+ conversion, inspect, and export need no key.
+Default Q8 lossless-container is the deliverable path; sub-Q8 is
+user-choice with intelligence-loss warning. Quantized weights carry
+the same key_id/public key/encrypted owner blob/permissions, manifest
+payload hash updated with a quantization attestation, and finetune
+stays gated by the same key (supply `--key-file` to re-sign under the
+same key_id). Lossless zstd/lzma container, dedup/tied tensors, and
+tokenizer compression options are reported by `--size-options`.
+
 ## Safety
 
 Model files are validated fail-closed before loading: one sequential
@@ -166,7 +197,7 @@ validates `.sfw` files, and adapts the runtime backend. Defaults and
 policy decisions (presented window, chunking, budgets, tiers) come
 from Blood; inspect them with `Engine().policy()`.
 
-Honest proportion (v0.2.0, unchanged in v0.4.0): Blood modules are ~270 lines vs ~990 lines
+Honest proportion (v0.2.0, unchanged in v0.5.0): Blood modules are ~270 lines vs ~990 lines
 of Python host — policy logic is in Blood, but the host (interpreter,
 file validation, runtime adapter) is still larger by line count. The
 native Blood runtime will shrink the Python side further.
