@@ -256,7 +256,8 @@ def verify_launch_package(
 # per process as a local replay guard.
 
 ACTIONS_LAUNCH = {"launch", "infer", "inspect"}
-ACTIONS_GATED = {"finetune", "train", "export", "modify", "merge", "distill"}
+ACTIONS_GATED = {"finetune", "train", "export", "modify", "merge", "distill",
+                 "extract", "abliterate"}
 
 
 def action_challenge(action: str, key_id: str, weights_sha256: str,

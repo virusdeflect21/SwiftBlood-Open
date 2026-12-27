@@ -4,7 +4,7 @@ import secrets
 from pathlib import Path
 from typing import Iterator, Sequence
 
-from . import _blood, _sfw, _verify
+from . import _blood, _sfw, _verify, gpu, security
 from .backends import Backend, HFBackend, Message, MockBackend, NativeBackend
 from .errors import (
     ActionBlockedError,
@@ -28,7 +28,11 @@ class Model:
             until the native runtime ships in a build -- it never falls
             back silently), "native"/"fast-native", "hf"/"hf-legacy"
             (explicit legacy runtime), or "mock" (tests).
-        device: e.g. "cuda" or "cpu" (backend default when None).
+        device: "auto" (CUDA if present, else CPU reported), "cuda",
+            "cuda:N", or "cpu". Explicit CUDA fails closed when
+            unavailable unless allow_cpu_fallback=True.
+        static_cache: HF static KV cache (warm up same shape first).
+        int8: torchao int8 weight-only on CUDA (hf backend).
         presented_window: max tokens presented to the model per request.
             Larger histories/corpora are served from memory tiers and only
             the presented window is prefilled.
@@ -45,6 +49,11 @@ class Model:
         backend: str = "auto",
         device: str | None = None,
         presented_window: int | None = None,
+        static_cache: bool = False,
+        int8: bool = False,
+        allow_cpu_fallback: bool = False,
+        audit_hook=None,
+        rate_limit_per_minute: float | None = None,
         validate: bool = True,
         expected_key_id: str | None = None,
         revocations=None,
@@ -64,6 +73,9 @@ class Model:
         self._revocations = revocations
         self._require_signature = require_signature
         self._used_nonces: set[str] = set()
+        self._audit_hook = audit_hook
+        self.audit_log: list[dict] = []
+        self._rate_limiter = security.RateLimiter(rate_limit_per_minute)
         if validate:
             self._manifest, self._size = self._load_manifest()
         else:
@@ -73,6 +85,9 @@ class Model:
                 raise InvalidModelError("invalid model file") from None
         self._backend_name = backend
         self._device = device
+        self.static_cache = static_cache
+        self.int8 = int8
+        self.allow_cpu_fallback = allow_cpu_fallback
         self._backend: Backend | None = None
         self.last_stats: Stats | None = None
 
@@ -105,6 +120,16 @@ class Model:
         """Encrypted owner blob presence metadata (never decrypted)."""
         return _verify.owner_blob_metadata(
             self._ensure_manifest().get("owner_blob"))
+
+    def fingerprint(self) -> dict:
+        """Signed-hash fingerprint; modified/abliterated copies differ."""
+        return security.fingerprint(self._ensure_manifest(), self._size)
+
+    def _audit(self, action, allowed, detail=""):
+        security.emit_audit(
+            self._audit_hook, self.audit_log,
+            security.AuditEvent(action=action, allowed=allowed,
+                                key_id=self.key_id, detail=detail))
 
     def inspect(self) -> ModelInfo:
         """Minimal info: name, size, status, signer/owner-blob presence."""
@@ -145,9 +170,16 @@ class Model:
         Each nonce is consumed once per process (replay guard).
         """
         manifest = self._ensure_manifest()
+        try:
+            security.check_permission(manifest, action)
+        except Exception:
+            self._audit(action, False, "permission-denied")
+            raise
         if action in _verify.ACTIONS_LAUNCH:
+            self._audit(action, True, "launch-class")
             return {"allowed": True, "action": action,
                     "key_id": self.key_id, "proof": "none-required"}
+        self._rate_limiter.check(action)
         if action not in _verify.ACTIONS_GATED:
             raise ActionBlockedError(f"unknown action {action!r} (fail-closed)")
         if not manifest.get("keygate"):
@@ -166,8 +198,10 @@ class Model:
         )
         nonce = result["nonce_hex"]
         if nonce in self._used_nonces:
+            self._audit(action, False, "proof-replayed")
             raise ActionBlockedError(f"{action} is blocked: proof replayed")
         self._used_nonces.add(nonce)
+        self._audit(action, True, "owner-key-proof")
         return result
 
     @property
@@ -196,13 +230,39 @@ class Model:
                 self._backend = HFBackend(
                     self.path, self._manifest,
                     device=self._device, presented_window=self.presented_window,
+                    static_cache=self.static_cache, int8=self.int8,
+                    allow_cpu_fallback=self.allow_cpu_fallback,
                 )
             elif name == "mock":
                 self._backend = MockBackend()
             else:  # native: fast streamed load, fail-closed generation
-                self._backend = NativeBackend(self.path, self._manifest)
+                self._backend = NativeBackend(
+                    self.path, self._manifest, device=self._device,
+                    static_cache=self.static_cache, int8=self.int8,
+                    allow_cpu_fallback=self.allow_cpu_fallback)
             self._backend.load()
         return self._backend
+
+    @property
+    def resolved_device(self) -> str:
+        """Concrete device after auto/CUDA/CPU resolution."""
+        return gpu.resolve_device(
+            self._device, allow_cpu_fallback=self.allow_cpu_fallback)
+
+    def gpu_info(self) -> dict:
+        """CUDA devices/VRAM visible to torch (safe without GPU)."""
+        info = gpu.gpu_info()
+        info["requested_device"] = self._device or "auto"
+        try:
+            info["resolved_device"] = self.resolved_device
+        except Exception as e:
+            info["resolved_device"] = None
+            info["device_error"] = str(e)
+        info["static_cache"] = self.static_cache
+        info["int8"] = self.int8
+        if info.get("resolved_device"):
+            info["vram"] = gpu.vram_report(info["resolved_device"])
+        return info
 
     def load(self) -> "Model":
         self._get_backend()
@@ -317,6 +377,9 @@ class Engine:
         backend: str = "auto",
         device: str | None = None,
         presented_window: int | None = None,
+        static_cache: bool = False,
+        int8: bool = False,
+        allow_cpu_fallback: bool = False,
         expected_key_id: str | None = None,
         revocations=None,
         require_signature: bool = False,
@@ -324,6 +387,9 @@ class Engine:
         self.backend = backend
         self.device = device
         self.presented_window = presented_window
+        self.static_cache = static_cache
+        self.int8 = int8
+        self.allow_cpu_fallback = allow_cpu_fallback
         self.expected_key_id = expected_key_id
         self.revocations = revocations
         self.require_signature = require_signature
@@ -334,10 +400,15 @@ class Engine:
             backend=self.backend,
             device=self.device,
             presented_window=self.presented_window,
+            static_cache=self.static_cache, int8=self.int8,
+            allow_cpu_fallback=self.allow_cpu_fallback,
             expected_key_id=self.expected_key_id,
             revocations=self.revocations,
             require_signature=self.require_signature,
         )
+
+    def gpu_info(self) -> dict:
+        return gpu.gpu_info()
 
     def policy(self) -> dict:
         """Effective policy, computed by the Blood core modules."""

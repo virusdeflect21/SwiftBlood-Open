@@ -4,11 +4,12 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swiftblood"
-version = "0.5.0"
+version = "0.6.0"
 description = "Python bindings for launching .sfw models"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { text = "All rights reserved unless a separate license is provided with a release" }
+license = "LicenseRef-MITNC-1.0"
+license-files = ["LICENSE"]
 authors = [{ name = "Swift" }]
 keywords = ["inference", "llm", "sfw"]
 classifiers = [
@@ -18,8 +19,9 @@ classifiers = [
 
 [project.optional-dependencies]
 hf = ["torch", "transformers", "accelerate", "safetensors"]
+gpu = ["torch", "transformers", "accelerate", "safetensors", "torchao"]
 adapter = ["peft"]
-all = ["torch", "transformers", "accelerate", "safetensors", "peft"]
+all = ["torch", "transformers", "accelerate", "safetensors", "peft", "torchao"]
 
 [project.scripts]
 swiftblood = "swiftblood.cli:main"

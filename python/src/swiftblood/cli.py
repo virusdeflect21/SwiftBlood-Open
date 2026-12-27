@@ -152,6 +152,10 @@ def _quantize_main(argv: list[str]) -> int:
 def main(argv: list[str] | None = None) -> int:
     argv = list(sys.argv[1:] if argv is None else argv)
     try:
+        if argv == ["--gpu-info"]:
+            from .gpu import gpu_info
+            print(json.dumps(gpu_info(), indent=2))
+            return 0
         if argv and argv[0] == "finetune":
             return _finetune_main(argv[1:])
         if argv and argv[0] == "quantize":
@@ -164,6 +168,16 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument("--inspect", action="store_true",
                         help="validate, show name/size/signature info")
         ap.add_argument("--max-tokens", type=int, default=256)
+        ap.add_argument("--device", default="auto",
+                        help="auto, cpu, cuda, or cuda:N")
+        ap.add_argument("--static-cache", action="store_true",
+                        help="HF static KV cache (warm up same shape)")
+        ap.add_argument("--int8", action="store_true",
+                        help="torchao int8 weight-only (CUDA, hf backend)")
+        ap.add_argument("--allow-cpu-fallback", action="store_true",
+                        help="explicitly allow CPU if CUDA unavailable")
+        ap.add_argument("--gpu-info", action="store_true",
+                        help="show CUDA devices/VRAM and exit")
         ap.add_argument("--backend", default="auto",
                         choices=["auto", "hf", "hf-legacy", "native",
                                  "fast-native", "mock"])
@@ -174,15 +188,20 @@ def main(argv: list[str] | None = None) -> int:
         ap.add_argument("--check-action",
                         choices=["launch", "infer", "inspect", "finetune",
                                  "train", "export", "modify", "merge",
-                                 "distill"],
+                                 "distill", "extract", "abliterate"],
                         help="check whether an action is allowed, then "
                              "exit; finetune-class actions need --proof")
         ap.add_argument("--proof", help="JSON file with owner key proof "
                         "{action, key_id, nonce_hex, challenge_sig_hex}")
         a = ap.parse_intermixed_args(argv)
-        model = Model(a.model, backend=a.backend,
+        model = Model(a.model, backend=a.backend, device=a.device,
+                      static_cache=a.static_cache, int8=a.int8,
+                      allow_cpu_fallback=a.allow_cpu_fallback,
                       expected_key_id=a.expected_key_id,
                       require_signature=a.require_signature)
+        if a.gpu_info:
+            print(json.dumps(model.gpu_info(), indent=2))
+            return 0
         if a.check_action:
             proof = None
             if a.proof:

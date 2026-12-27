@@ -19,7 +19,9 @@ from .errors import (
     SignatureError,
     SwiftBloodError,
 )
+from .gpu import DeviceInfo, cuda_devices, gpu_info, resolve_device, vram_report
 from .model import Engine, Model
+from .security import AuditEvent, RateLimiter
 from .quantize import compress_container, inspect_weights, quantize_file, quantize_sfw, size_options
 from .training import (
     METHODS,
@@ -34,10 +36,17 @@ from .training import (
 )
 from .types import GenerationResult, ModelInfo, Stats
 
-__version__ = "0.5.0"
+__version__ = "0.6.0"
 __all__ = [
     "Engine",
     "Model",
+    "DeviceInfo",
+    "cuda_devices",
+    "gpu_info",
+    "resolve_device",
+    "vram_report",
+    "AuditEvent",
+    "RateLimiter",
     "GenerationResult",
     "ModelInfo",
     "Stats",

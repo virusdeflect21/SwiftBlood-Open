@@ -1,157 +1,159 @@
-# swiftblood (Python)
+# SwiftBlood Open (Python)
 
-Launch `.sfw` models from Python, llama.cpp-style.
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](https://github.com/the-shop/mitnc/blob/main/versions/MITNC-1.0/LICENSE)
+
+Launch `.sfw` models from Python or the console — llama.cpp-style API,
+GPU support, key-gated finetuning, and non-gated quantization.
+
+> **License:** `LicenseRef-MITNC-1.0` — MIT + No Claude. MIT-style
+> permissive terms for everyone except the Excluded Party defined in
+> [LICENSE](LICENSE) (Anthropic, PBC and affiliates/agents/systems).
+> **Source-available, not OSI Open Source** (OSI bans discrimination
+> against persons/groups). License text from
+> [the-shop/mitnc](https://github.com/the-shop/mitnc), `versions/MITNC-1.0`;
+> upstream notices preserved in `LICENSE`, plus a custom
+> anti-abliteration/owner-key clause (Section 4): no abliteration,
+> uncensoring, refusal removal, weight modification, finetune, or
+> export without owner-key authorization. Source-available, not
+> legal advice. Third-party dependencies and
+> model weights keep their own licenses — never strip their notices.
 
 ## Install
 
-From this repo (until published to PyPI):
-
 ```bash
+# Inspect / validate / fast-load only (standard library):
 pip install "git+https://github.com/virusdeflect21/SwiftBlood-Open.git#subdirectory=python"
-# runtime dependencies for generation:
-pip install "swiftblood[hf] @ git+https://github.com/virusdeflect21/SwiftBlood-Open.git#subdirectory=python"
+
+# Generation (legacy HF runtime) + GPU:
+pip install "swiftblood[gpu] @ git+https://github.com/virusdeflect21/SwiftBlood-Open.git#subdirectory=python"
+
+# LoRA/adapter finetuning:
+pip install "swiftblood[all] @ git+https://github.com/virusdeflect21/SwiftBlood-Open.git#subdirectory=python"
 ```
 
-Or from a local checkout / wheel:
+For CUDA, install a CUDA build of PyTorch for your driver first
+(see pytorch.org), then the `gpu` extra above.
 
-```bash
-pip install ./python
-pip install "swiftblood[hf]"
-```
-
-Inspect/validation and fast native launching work with the standard
-library only. Generation in this build uses the explicit legacy runtime:
-install the `hf` extra (some model files also need the `adapter` extra)
-and pass `backend="hf"`.
-
-## Use
+## Quickstart
 
 ```python
-from swiftblood import Engine, Model
+from swiftblood import Engine, Model, gpu_info
 
-model = Model("model.sfw")                   # fast native launching
-print(model.inspect())                       # name / size / status only
-model.load()                                 # streamed load, lazy tokenizer
+print(gpu_info())                       # CUDA devices + VRAM, or why not
 
-model = Model("model.sfw", backend="hf")     # explicit legacy runtime
-print(model.generate("Who are you?"))        # -> GenerationResult (str-able)
+model = Model("model.sfw")              # fast native launching path
+print(model.inspect())                  # name/size/signature/key info
+model.load()                            # streamed load, lazy tokenizer
+
+# Generation in this build: explicit legacy runtime, GPU selected:
+model = Model("model.sfw", backend="hf", device="cuda",
+              static_cache=True, int8=True)
+print(model.gpu_info())                 # resolved device + VRAM report
+print(model.generate("Who are you?"))
 print(model.chat([{"role": "user", "content": "Hi"}]))
-
 for chunk in model.stream("Tell a story"):
     print(chunk, end="")
-
-print(model.stats())  # {'prompt_tokens': ..., 'decode_tps': ..., 'prefill_tps': ..., 'ttft_seconds': ...}
+print(model.stats())  # TPS/prefill/TTFT/device/VRAM peak of last run
 model.close()
 ```
 
-```python
-engine = Engine(backend="hf", presented_window=8192)
-model = engine.load("model.sfw")
-with model:
-    print(model.generate("17 * 24 = ?", max_tokens=64, temperature=0.0))
-```
-
-CLI:
-
 ```bash
+swiftblood --gpu-info
 swiftblood model.sfw --inspect
-swiftblood model.sfw --backend hf "Who are you?"
-swiftblood model.sfw --backend hf            # interactive
+swiftblood model.sfw --backend hf --device cuda --static-cache "Who are you?"
+swiftblood model.sfw --backend hf --device cuda:0 --int8   # interactive
 ```
 
-## Options
+## GPU support
 
-- `backend`: `"auto"` (default) selects the fast native launching path
-  and fails closed for generation until the native runtime ships in a
-  build -- it never falls back silently. `"native"` / `"fast-native"` is
-  the same path explicitly; `"hf"` / `"hf-legacy"` selects the legacy
-  runtime explicitly; `"mock"` is deterministic, for tests.
-- `device`: `"cuda"` / `"cpu"` (auto when omitted).
-- `presented_window`: max tokens presented per request (default 8192).
-  Larger histories are served from memory tiers; only the presented
-  window is prefilled.
+- `device="auto"` (default): CUDA if present, otherwise CPU — the
+  resolved device is always reported (`model.resolved_device`,
+  `model.gpu_info()`, `model.stats()["device"]`), never hidden.
+- `device="cuda"` / `"cuda:N"`: explicit GPU. **Fails closed** when
+  CUDA is unavailable or the index does not exist; pass
+  `allow_cpu_fallback=True` (CLI `--allow-cpu-fallback`) only if you
+  really want CPU fallback.
+- `device="cpu"`: explicit CPU.
+- `static_cache=True`: Hugging Face static KV cache. Warm up with the
+  same shape first; compile/capture time is not decode speed.
+- `int8=True`: torchao int8 weight-only quantization on CUDA
+  (`swiftblood[gpu]` extra). Fails closed without torchao/CUDA.
+- VRAM: `gpu_info()` lists each device's total/free VRAM;
+  `stats()` reports peak allocated VRAM for the last generation.
+- Native backend interface: accepts the same device/static-cache/int8
+  options, resolves/reports the device, streams the model, and
+  **fails closed for generation** until the native runtime ships in a
+  build. It never falls back silently and never emits fake tokens —
+  select `backend="hf"` explicitly for generation today.
 
-## Launch signatures and finetune controls
+## Benchmarks (measured, labelled — no fake TPS)
 
-A model package may carry a signed launch manifest (public key,
-`key_id`, Ed25519 signature, bound SHA-256). Launching verifies it --
-no key needed:
+Swift Mini (1.7B class, Q8 `.sfw`) on a Tesla T4, HF harness unless
+stated. These are measurements of specific builds/prompts, not
+guarantees for your hardware or model:
 
-```python
-model = Model("model.sfw", require_signature=True,
-              expected_key_id="56475aa75463474c")  # pin the signer
-print(model.inspect())       # signed / key_id / owner_blob_present
-print(model.authorize_action("launch"))    # allowed, no key
-model.authorize_action("finetune")         # blocked: key proof required
-```
+| Metric | Measured |
+|---|---|
+| Decode, batch 1, int8 + static cache | **57.5 tok/s** |
+| Decode, batch 1, suffix-copy speculative, end-to-end | **65.0 tok/s** (copy/RAG spans only) |
+| Decode, batch 1, fp16 harness baseline | 23.7–27.5 tok/s |
+| Decode, batch 16 aggregate (server throughput, not per-user) | 183.1 tok/s useful |
+| Prefill, 8k tokens | **5,436–5,540 tok/s** (TTFT ≈1.48 s loaded) |
+| Warm launch (validate + streamed load, local) | **1.05–1.94 s**, RSS 27–84 MB |
+| Cold HF launch | 65–69 s (download/import/tokenizer bound) |
+| Model file | 1,750,061,100 B Q8; 1,526,340,639 B lossless zstd |
 
-Finetune-class actions (`finetune`/`train`/`export`/`modify`/`merge`/
-`distill`) are blocked unless presented a proof signed *outside* this
-package by the owner private key over `model.make_action_challenge(...)`.
-Only the closed-source side generates keys and signs packages. This
-open package allows finetuning *via keys* through the verify/challenge
-interface above, and is verify-only: it contains no private-key
-handling, no signing/key generation, and no training code. An encrypted owner blob
-(training metadata) may be present in the package; only its presence
-metadata is exposed, never decrypted here.
+Analytic targets (native Q8 kernels, grouped verify, drafters) are
+**not** claimed as TPS until measured end-to-end on the target GPU.
 
-Honest limit: a signature proves the manifest was signed by the holder
-of the matching private key and the bound bytes are unchanged. Pin
-`expected_key_id` to authenticate *whose* key it is. Readable weights
-can still be copied and used with other tooling -- key gating controls
-the official pipeline/hosted service, it is not DRM.
+## `.sfw` file format
 
-CLI: `swiftblood model.sfw --inspect --require-signature
---expected-key-id <id>`, `swiftblood model.sfw --check-action finetune`
-(blocked without `--proof proof.json`).
+A `.sfw` package is a validated container: manifest (model metadata,
+payload SHA-256, optional launch signature/key info), embedded config/
+tokenizer files, and weight tensors (e.g. per-row Q8 codes + scales).
+Loading validates fail-closed in one sequential payload-hash pass with
+allowlisted embedded names and confined extraction, streams tensors in
+bounded chunks, and parses the tokenizer lazily on first use. Model
+files cannot execute code; remote code is never trusted.
 
-### Finetuning via key (console)
+## Finetuning via owner key (gated)
+
+Only the **closed-source** side generates keys and signs packages.
+This open package launches without a key and allows finetuning
+**via keys**: the console asks for the owner key (hidden prompt or
+`--key-file key.txt`), correct key unlocks that `.sfw`, wrong/no key
+blocks before training. The key is never echoed, logged, or stored.
 
 ```bash
 swiftblood finetune model.sfw --dataset data.jsonl \
   --method lora --lr 1e-4 --epochs 2 --batch-size 4 \
   --grad-accum-steps 2 --optimizer adamw --scheduler cosine \
-  --max-grad-norm 1.0 --seq-len 1024 \
+  --max-grad-norm 1.0 --seq-len 1024 --device cuda \
   --eval-dataset eval.jsonl --eval-steps 50 \
   --save-steps 100 --output-dir out
-# Owner key (hidden): ********   <- hidden prompt, never echoed/logged
-# or: --key-file key.txt
+# Owner key (hidden): ********
 ```
-
-Correct key unlocks finetuning that `.sfw`; wrong key blocks before
-any training. Python API mirrors it with full PyTorch-style controls
-(`FinetuneConfig`: dataset streaming, optimizer/scheduler/lr/epochs/
-batch/grad-accum/clip, LoRA or full, checkpoint/resume/eval/export):
 
 ```python
 from swiftblood import Model, FinetuneConfig
-model = Model("model.sfw", require_signature=True)
+model = Model("model.sfw", require_signature=True,
+              expected_key_id="<pin signer key_id>")
+print(model.authorize_action("launch"))     # allowed, no key
+model.authorize_action("finetune")          # blocked without proof
 result = model.finetune("data.jsonl", FinetuneConfig(
     method="lora", learning_rate=1e-4, epochs=2, batch_size=4,
-    grad_accum_steps=2, optimizer="adamw", scheduler="cosine",
-    max_grad_norm=1.0, streaming=True, save_steps=100,
-    eval_steps=50, resume_from=None, output_dir="out"),
-    eval_dataset="eval.jsonl")  # asks owner key, hidden prompt
+    device="cuda", streaming=True, output_dir="out"))
 ```
 
-Training is real or it does not run: install `swiftblood[hf]` (plus
-`swiftblood[adapter]` for LoRA) or finetune fail-closes with a clear
-backend-unavailable error after key unlock -- never fake training.
+Methods: `sft`, `full`, `continued-pretrain`, `instruction`,
+`curriculum`, `lora`, `adapter`, `prefix-tuning`, `prompt-tuning`,
+`ia3`, `dora`, `vera`, `moe-expert`, `dpo`, `orpo`, `kto`, `ipo`,
+`ppo`, `grpo`, `rlhf`, `rlaif`, `distillation`, `neftune`, with
+dataset streaming, packing/masking, checkpoint/resume, and eval.
+QLoRA/sub-Q8 training is rejected per the Q8 intelligence floor.
+Missing backends (torch/peft/trl) fail closed — never fake training.
 
-### Finetune methods
-
-All feasible methods via `--method` / `FinetuneConfig(method=...)`:
-`sft`, `full`, `continued-pretrain`, `instruction`, `curriculum`,
-`lora`, `adapter`, `prefix-tuning`, `prompt-tuning`, `ia3`, `dora`,
-`vera`, `moe-expert`, `dpo`, `orpo`, `kto`, `ipo`, `ppo`, `grpo`,
-`rlhf`, `rlaif`, `distillation`, `neftune` (plus `packing`,
-`mask_prompt`, `neftune_alpha` options). Preference datasets are
-`{"prompt", "chosen", "rejected"}` (KTO: `completion`+`label`).
-QLoRA/sub-Q8 training methods are rejected per the Q8 floor.
-Adapter-family needs `swiftblood[adapter]`, PPO/GRPO/RLHF/RLAIF need
-`trl`; missing backends fail closed, never fake training.
-
-### Quantization (non-gated) and size reduction
+## Quantization and compression (non-gated)
 
 ```bash
 swiftblood quantize model.sfw model-q8.sfw --bits 8     # default Q8
@@ -160,44 +162,65 @@ swiftblood quantize model.sfw --size-options            # tradeoff report
 swiftblood quantize model.sfw model.sfw.zst --compress zstd
 ```
 
-Q4/Q5/Q6/Q8/Q8+ conversion, inspect, and export need no key.
-Default Q8 lossless-container is the deliverable path; sub-Q8 is
-user-choice with intelligence-loss warning. Quantized weights carry
-the same key_id/public key/encrypted owner blob/permissions, manifest
-payload hash updated with a quantization attestation, and finetune
-stays gated by the same key (supply `--key-file` to re-sign under the
-same key_id). Lossless zstd/lzma container, dedup/tied tensors, and
-tokenizer compression options are reported by `--size-options`.
+Q4/Q5/Q6/Q8/Q16 conversion, inspect, and lossless zstd/lzma/gzip
+container compression need no key. Default Q8 is the deliverable
+path; sub-Q8 is user choice with an intelligence-loss warning.
+Quantized weights carry the same `key_id`/public key/encrypted owner
+blob/permissions, the payload hash is updated with a quantization
+attestation, and finetuning stays gated by the same key.
 
-## Safety
+## Anti-abliteration and key controls
 
-Model files are validated fail-closed before loading: one sequential
-payload-hash pass (allowlisted embedded names, confined extraction).
-Loading streams tensors in bounded chunks and parses the tokenizer
-lazily, on first use. Model files cannot execute code: remote code is
-never trusted.
+Weight modification — including refusal-direction removal
+(abliteration) — is detected/blocked **inside the official pipeline**:
 
-## Limits
+- Signed manifest binds payload SHA-256, permissions, public key, and
+  `key_id`; tampering, wrong pin (`expected_key_id`), or revoked
+  signer fails closed at launch.
+- `finetune`/`train`/`export`/`modify`/`merge`/`distill`/`extract`/
+  `abliterate` require an owner-key proof over a fresh challenge;
+  nonces are single-use per process (hosted: server-side single-use,
+  expiring). Check with
+  `swiftblood model.sfw --check-action abliterate`.
+- `model.fingerprint()` derives a stable fingerprint from the signed
+  payload hash + `key_id`; a modified copy's fingerprint differs, and
+  re-signing under another key changes `key_id`. Pin expected values.
+- Encrypted owner blob: presence metadata only, never decrypted here.
+- Audit/rate hooks: `Model(audit_hook=fn, rate_limit_per_minute=N)`;
+  events land in `model.audit_log`. Hosted rate/abuse limits and
+  revocation are authoritative server-side.
 
-This build's generation backend is the explicit legacy Python runtime
-adapter behind the clean API; the fast native launching path loads the
-model and fails closed for generation until the native runtime ships. Source is readable and model weights are in
-the `.sfw` file itself — treat distribution accordingly.
+Honest limit: readable client-side weights can be abliterated or
+copied **outside** the official pipeline by whoever holds the file.
+This is integrity/ownership control, not DRM. Hosted enforcement —
+weights never leave the server, signed job requests, watermark/
+fingerprint lineage checks — is the strong control.
 
-## License
+## Security limits (honest)
 
-All rights reserved unless a separate license is provided with a release.
+- A launch signature (Ed25519 + SHA-256) proves the manifest was
+  signed by the holder of the matching private key and bound bytes
+  are unchanged. Pin `expected_key_id` to authenticate *whose* key.
+- Key gating controls the official pipeline/hosted service. It is
+  **not DRM**: readable client-side weights can be copied and used
+  with other tooling, and a fork can strip gates. Hosted enforcement
+  (weights server-side, signed job requests) is the strong control.
+- The encrypted owner blob is presence-metadata only here; this
+  package never decrypts it and contains no key generation.
+- Pure-Python Ed25519 verify is slow/non-constant-time; swap a vetted
+  crypto library for production hosted deployment.
 
 ## Blood core
 
 Core policy logic is written in Blood (`src/swiftblood/blood/*.blood`:
 engine, memory, prefill, decode, exactness, streamsplice, pulsecommit).
-Python is the thin host: it parses/checks/evaluates Blood modules,
-validates `.sfw` files, and adapts the runtime backend. Defaults and
-policy decisions (presented window, chunking, budgets, tiers) come
-from Blood; inspect them with `Engine().policy()`.
+Python is the thin host: Blood interpreter/checker, `.sfw` validation,
+GPU/device handling, and runtime adapters. Inspect policy with
+`Engine().policy()`.
 
-Honest proportion (v0.2.0, unchanged in v0.5.0): Blood modules are ~270 lines vs ~990 lines
-of Python host — policy logic is in Blood, but the host (interpreter,
-file validation, runtime adapter) is still larger by line count. The
-native Blood runtime will shrink the Python side further.
+## License
+
+MIT + No Claude License (`MITNC-1.0`), SPDX
+`LicenseRef-MITNC-1.0` — see [LICENSE](LICENSE). Source-available,
+not OSI Open Source. Commercial use is free for everyone who is not
+an Excluded Party as defined in the license.

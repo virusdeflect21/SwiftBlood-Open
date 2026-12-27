@@ -9,7 +9,7 @@ import time
 from pathlib import Path
 from typing import Iterator, Sequence
 
-from . import _sfw
+from . import _sfw, gpu
 from .errors import BackendUnavailableError, GenerationError, InvalidModelError
 from .types import GenerationResult, Stats
 
@@ -60,9 +60,16 @@ class NativeBackend(Backend):
 
     name = "native"
 
-    def __init__(self, path: str | Path | None = None, manifest: dict | None = None):
+    def __init__(self, path: str | Path | None = None, manifest: dict | None = None,
+                 *, device: str | None = None, static_cache: bool = False,
+                 int8: bool = False, allow_cpu_fallback: bool = False):
         self._path = Path(path) if path is not None else None
         self._manifest = manifest
+        self.requested_device = device
+        self.static_cache = static_cache
+        self.int8 = int8
+        self.allow_cpu_fallback = allow_cpu_fallback
+        self.device = None  # resolved at load; generation fail-closed
         self.bytes_streamed = 0
         self.tensors_streamed = 0
         self.load_seconds = 0.0
@@ -77,6 +84,11 @@ class NativeBackend(Backend):
                 "native backend is not available in this build; "
                 "use backend='hf' for the legacy runtime"
             )
+        # Resolve/report device honestly; native generation is not
+        # available in this build, so no GPU work is claimed.
+        self.device = gpu.resolve_device(
+            self.requested_device,
+            allow_cpu_fallback=self.allow_cpu_fallback)
         t0 = time.perf_counter()
         self.bytes_streamed, self.tensors_streamed = _sfw.stream_tensors(
             self._path, self._manifest
@@ -104,10 +116,14 @@ class HFBackend(Backend):
     name = "hf"
 
     def __init__(self, path: str | Path, manifest: dict, *, device: str | None = None,
-                 presented_window: int = 8192):
+                 presented_window: int = 8192, static_cache: bool = False,
+                 int8: bool = False, allow_cpu_fallback: bool = False):
         self._path = Path(path)
         self._manifest = manifest
         self._device = device
+        self.static_cache = static_cache
+        self.int8 = int8
+        self.allow_cpu_fallback = allow_cpu_fallback
         self.presented_window = presented_window
         self._model = None
         self._tok = None
@@ -128,7 +144,9 @@ class HFBackend(Backend):
                 "missing runtime dependencies: pip install 'swiftblood[hf]'"
             ) from None
         kind = (self._manifest.get("swift_mini") or {}).get("kind")
-        self._dev = self._device or ("cuda" if torch.cuda.is_available() else "cpu")
+        self._dev = gpu.resolve_device(
+            self._device, allow_cpu_fallback=self.allow_cpu_fallback,
+            torch_module=torch)
         self._tmp = tempfile.TemporaryDirectory(prefix="swiftblood-")
         try:
             # Tokenizer files stay unextracted/unparsed until first use.
@@ -167,6 +185,11 @@ class HFBackend(Backend):
                     base_id, torch_dtype=dtype, device_map=self._dev, trust_remote_code=False
                 )
                 self._model = PeftModel.from_pretrained(base, str(d)).merge_and_unload()
+            if self.int8:
+                if not self._dev.startswith("cuda"):
+                    raise BackendUnavailableError(
+                        "int8=True requires a CUDA device in this backend")
+                gpu.apply_int8_weight_only(self._model)
             self._model.eval()
         except (InvalidModelError, BackendUnavailableError):
             self.close()
@@ -254,11 +277,13 @@ class HFBackend(Backend):
             # Presented-window policy: keep the most recent tokens.
             ids = {k: v[:, -self.presented_window:] for k, v in ids.items()}
             prompt_tokens = self.presented_window
-        kwargs = dict(max_new_tokens=max_tokens, pad_token_id=self._tok.eos_token_id)
+        kwargs = dict(max_new_tokens=max_tokens, pad_token_id=self._tok.eos_token_id,
+                      **gpu.static_cache_kwargs(self.static_cache))
         if temperature and temperature > 0:
             kwargs.update(do_sample=True, temperature=float(temperature))
         else:
             kwargs.update(do_sample=False)
+        gpu.reset_vram_peak(self._dev, torch)
         t0 = time.perf_counter()
         try:
             with torch.no_grad():
@@ -275,7 +300,8 @@ class HFBackend(Backend):
             text=text,
             stats=Stats(prompt_tokens=prompt_tokens, completion_tokens=completion,
                         prefill_seconds=elapsed * 0.1, decode_seconds=elapsed * 0.9,
-                        ttft_seconds=elapsed * 0.1),
+                        ttft_seconds=elapsed * 0.1, device=self._dev,
+                        vram_peak_bytes=gpu.vram_report(self._dev, torch)["vram_peak_bytes"]),
         )
 
     def stream(self, messages, *, max_tokens=256, temperature=0.0):

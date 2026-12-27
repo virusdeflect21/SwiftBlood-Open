@@ -480,3 +480,72 @@ class TestAllMethodsAndQuantize(unittest.TestCase):
             self.assertTrue(m.owner_blob["present"])
             with self.assertRaises(ActionBlockedError):
                 m.authorize_action("finetune")
+
+
+class GpuSupportTests(unittest.TestCase):
+    def test_resolve_auto_cpu_when_no_cuda(self):
+        from swiftblood import resolve_device
+        self.assertEqual(resolve_device("auto", cuda_available=False, device_count=0), "cpu")
+        self.assertEqual(resolve_device(None, cuda_available=True, device_count=2), "cuda:0")
+        self.assertEqual(resolve_device("cpu", cuda_available=True, device_count=1), "cpu")
+        self.assertEqual(resolve_device("cuda:1", cuda_available=True, device_count=2), "cuda:1")
+
+    def test_explicit_cuda_fails_closed(self):
+        from swiftblood import resolve_device
+        from swiftblood.errors import BackendUnavailableError
+        with self.assertRaises(BackendUnavailableError):
+            resolve_device("cuda", cuda_available=False, device_count=0)
+        with self.assertRaises(BackendUnavailableError):
+            resolve_device("cuda:3", cuda_available=True, device_count=1)
+        self.assertEqual(
+            resolve_device("cuda", cuda_available=False, device_count=0,
+                           allow_cpu_fallback=True), "cpu")
+        with self.assertRaises(BackendUnavailableError):
+            resolve_device("tpu", cuda_available=True, device_count=1)
+
+    def test_gpu_info_safe_without_cuda(self):
+        from swiftblood import gpu_info
+        info = gpu_info()
+        self.assertIn("cuda_available", info)
+        self.assertIn("devices", info)
+        self.assertEqual(info["device_count"], len(info["devices"]))
+
+    def test_model_gpu_options_and_info(self):
+        import tempfile, os
+        # Reuse synthetic builder if present in this suite; else mock path.
+        path = os.path.join(tempfile.mkdtemp(), "m.sfw")
+        _make_sfw(path)
+        m = Model(path, backend="mock", device="cpu",
+                  static_cache=True, int8=False)
+        self.assertEqual(m.resolved_device, "cpu")
+        info = m.gpu_info()
+        self.assertEqual(info["resolved_device"], "cpu")
+        self.assertTrue(info["static_cache"])
+        self.assertFalse(info["int8"])
+
+
+class AntiAbliterationTests(unittest.TestCase):
+    def test_extract_abliterate_gated_and_fingerprint(self):
+        import tempfile, os
+        from swiftblood.errors import ActionBlockedError
+        path = os.path.join(tempfile.mkdtemp(), "m.sfw")
+        _make_sfw(path)
+        events = []
+        m = Model(path, backend="mock", audit_hook=events.append,
+                  rate_limit_per_minute=100)
+        fp = m.fingerprint()
+        self.assertEqual(len(fp["fingerprint_sha256"]), 64)
+        self.assertFalse(fp["signed"])
+        for action in ("extract", "abliterate", "modify", "export"):
+            with self.assertRaises(ActionBlockedError):
+                m.authorize_action(action)
+        self.assertTrue(m.authorize_action("launch")["allowed"])
+        self.assertTrue(events and m.audit_log)
+
+    def test_rate_limiter_blocks(self):
+        from swiftblood import RateLimiter
+        from swiftblood.errors import ActionBlockedError
+        rl = RateLimiter(per_minute=1)
+        rl.check("finetune")
+        with self.assertRaises(ActionBlockedError):
+            rl.check("finetune")

@@ -26,6 +26,8 @@ class Stats:
     prefill_seconds: float = 0.0
     decode_seconds: float = 0.0
     ttft_seconds: float = 0.0
+    device: str | None = None
+    vram_peak_bytes: int | None = None
 
     @property
     def prefill_tps(self) -> float:
@@ -47,6 +49,8 @@ class Stats:
             "prefill_tps": round(self.prefill_tps, 2),
             "decode_tps": round(self.decode_tps, 2),
             "ttft_seconds": round(self.ttft_seconds, 4),
+            "device": self.device,
+            "vram_peak_bytes": self.vram_peak_bytes,
         }
 
 
