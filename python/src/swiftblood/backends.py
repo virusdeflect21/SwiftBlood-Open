@@ -49,16 +49,54 @@ class MockBackend(Backend):
 
 
 class NativeBackend(Backend):
-    """Native runtime interface. Fail-closed until the native runtime ships."""
+    """Fast native launching path.
+
+    Load streams the model tensors sequentially in bounded chunks and
+    leaves the tokenizer unparsed (lazy). Generation stays fail-closed
+    until the native runtime ships in a build: no fake tokens, and no
+    silent fallback to the legacy runtime -- select it explicitly with
+    backend="hf".
+    """
 
     name = "native"
 
+    def __init__(self, path: str | Path | None = None, manifest: dict | None = None):
+        self._path = Path(path) if path is not None else None
+        self._manifest = manifest
+        self.bytes_streamed = 0
+        self.tensors_streamed = 0
+        self.load_seconds = 0.0
+        self.tokenizer_loaded = False
+        self._loaded = False
+
     def load(self) -> None:
-        raise BackendUnavailableError("native backend is not available in this build")
+        if self._loaded:
+            return
+        if self._path is None or self._manifest is None:
+            raise BackendUnavailableError(
+                "native backend is not available in this build; "
+                "use backend='hf' for the legacy runtime"
+            )
+        t0 = time.perf_counter()
+        self.bytes_streamed, self.tensors_streamed = _sfw.stream_tensors(
+            self._path, self._manifest
+        )
+        self.load_seconds = time.perf_counter() - t0
+        self._loaded = True
+
+    def generate(self, messages, *, max_tokens=256, temperature=0.0):
+        self.load()
+        raise BackendUnavailableError(
+            "native generation is not available in this build; "
+            "use backend='hf' for the legacy runtime"
+        )
+
+    def close(self) -> None:
+        self._loaded = False
 
 
 class HFBackend(Backend):
-    """Hugging Face runtime adapter behind the clean public API.
+    """Legacy Hugging Face runtime adapter (explicit backend="hf" only).
 
     Requires: pip install 'swiftblood[hf]'  (plus [adapter] for adapter files)
     """
@@ -75,6 +113,9 @@ class HFBackend(Backend):
         self._tok = None
         self._dev = "cpu"
         self._tmp: tempfile.TemporaryDirectory | None = None
+        self._dir: Path | None = None
+        self._base_id: str | None = None
+        self.tokenizer_loaded = False
 
     def load(self) -> None:
         if self._model is not None:
@@ -90,31 +131,21 @@ class HFBackend(Backend):
         self._dev = self._device or ("cuda" if torch.cuda.is_available() else "cpu")
         self._tmp = tempfile.TemporaryDirectory(prefix="swiftblood-")
         try:
-            d = _sfw.extract(self._path, self._manifest, self._tmp.name)
+            # Tokenizer files stay unextracted/unparsed until first use.
+            d = _sfw.extract(
+                self._path, self._manifest, self._tmp.name,
+                exclude=_sfw.TOKENIZER_FILES,
+            )
+            self._dir = d
             if kind == "full_model_q8":
                 os.environ.setdefault("HF_HUB_OFFLINE", "1")
                 os.environ.setdefault("TRANSFORMERS_OFFLINE", "1")
                 raw_cfg = json.loads((d / "config.json").read_text()) if (d / "config.json").exists() else {}
                 if "auto_map" in raw_cfg:
                     raise InvalidModelError("invalid model file")
-                from safetensors.torch import load_file
-
-                self._tok = AutoTokenizer.from_pretrained(str(d), trust_remote_code=False)
                 cfg = AutoConfig.from_pretrained(str(d), trust_remote_code=False)
                 model = AutoModelForCausalLM.from_config(cfg, trust_remote_code=False).to(torch.float16)
-                qd = load_file(str(d / "model.q8.safetensors"))
-                sd = {}
-                for name, t in qd.items():
-                    if name.endswith(".__q8scale"):
-                        continue
-                    sk = name + ".__q8scale"
-                    if sk in qd:
-                        flat = t.float().reshape(t.shape[0], -1)
-                        sd[name] = (flat * qd[sk][:, None]).reshape(t.shape).to(torch.float16)
-                    else:
-                        sd[name] = t.to(torch.float16)
-                model.load_state_dict(sd, strict=False)
-                del qd, sd
+                self._load_q8_streamed(torch, model, d / "model.q8.safetensors")
                 self._model = model.to(self._dev)
             else:
                 try:
@@ -131,7 +162,7 @@ class HFBackend(Backend):
                     raise InvalidModelError("invalid model file")
                 (d / "adapter_config.json").write_text(json.dumps(cfg))
                 dtype = torch.float16 if self._dev == "cuda" else torch.float32
-                self._tok = AutoTokenizer.from_pretrained(base_id, trust_remote_code=False)
+                self._base_id = base_id
                 base = AutoModelForCausalLM.from_pretrained(
                     base_id, torch_dtype=dtype, device_map=self._dev, trust_remote_code=False
                 )
@@ -144,6 +175,65 @@ class HFBackend(Backend):
             self.close()
             raise GenerationError("could not load model") from None
 
+    @staticmethod
+    def _load_q8_streamed(torch, model, q8_path: Path) -> None:
+        """Dequantize Q8 tensors one at a time into the model.
+
+        Avoids holding the full quantized dict plus a full fp16 dict at
+        once; each tensor is freed after it is copied in.
+        """
+        from safetensors import safe_open
+
+        targets = dict(model.named_parameters())
+        targets.update(dict(model.named_buffers()))
+        leftover = {}
+        with safe_open(str(q8_path), framework="pt") as f:
+            keys = set(f.keys())
+            for name in keys:
+                if name.endswith(".__q8scale"):
+                    continue
+                t = f.get_tensor(name)
+                sk = name + ".__q8scale"
+                if sk in keys:
+                    scale = f.get_tensor(sk)
+                    flat = t.float().reshape(t.shape[0], -1)
+                    value = (flat * scale[:, None]).reshape(t.shape).to(torch.float16)
+                    del scale, flat
+                else:
+                    value = t.to(torch.float16)
+                del t
+                target = targets.get(name)
+                if target is not None and tuple(target.shape) == tuple(value.shape):
+                    with torch.no_grad():
+                        target.copy_(value.to(target.dtype))
+                    del value
+                else:
+                    leftover[name] = value
+        if leftover:
+            model.load_state_dict(leftover, strict=False)
+            leftover.clear()
+
+    def _ensure_tokenizer(self) -> None:
+        """Parse the tokenizer on first use, not at load time."""
+        if self._tok is not None:
+            return
+        from transformers import AutoTokenizer
+
+        if self._base_id is not None:
+            self._tok = AutoTokenizer.from_pretrained(
+                self._base_id, trust_remote_code=False
+            )
+        else:
+            assert self._dir is not None
+            _sfw.extract(
+                self._path, self._manifest, self._dir,
+                only=_sfw.TOKENIZER_FILES,
+            )
+            self._tok = AutoTokenizer.from_pretrained(
+                str(self._dir), trust_remote_code=False
+            )
+        self.tokenizer_loaded = True
+
     def _render(self, messages: Sequence[Message]) -> str:
         try:
             return self._tok.apply_chat_template(
@@ -154,6 +244,7 @@ class HFBackend(Backend):
 
     def generate(self, messages, *, max_tokens=256, temperature=0.0):
         self.load()
+        self._ensure_tokenizer()
         import torch
 
         rendered = self._render(messages)
@@ -196,6 +287,9 @@ class HFBackend(Backend):
     def close(self) -> None:
         self._model = None
         self._tok = None
+        self._dir = None
+        self._base_id = None
+        self.tokenizer_loaded = False
         if self._tmp is not None:
             self._tmp.cleanup()
             self._tmp = None

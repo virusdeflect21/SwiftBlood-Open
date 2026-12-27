@@ -14,7 +14,7 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("prompt", nargs="*", help="prompt (omit for interactive chat)")
     ap.add_argument("--inspect", action="store_true", help="validate, show name/size only")
     ap.add_argument("--max-tokens", type=int, default=256)
-    ap.add_argument("--backend", default="auto", choices=["auto", "hf", "native", "mock"])
+    ap.add_argument("--backend", default="auto", choices=["auto", "hf", "hf-legacy", "native", "fast-native", "mock"])
     a = ap.parse_intermixed_args(argv)
     try:
         model = Model(a.model, backend=a.backend)

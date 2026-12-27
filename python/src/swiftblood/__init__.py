@@ -19,7 +19,7 @@ from .errors import (
 from .model import Engine, Model
 from .types import GenerationResult, ModelInfo, Stats
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 __all__ = [
     "Engine",
     "Model",

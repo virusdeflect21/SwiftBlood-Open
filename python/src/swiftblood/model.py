@@ -19,7 +19,10 @@ class Model:
     ...     print(chunk, end="")
 
     Options:
-        backend: "auto" (default), "hf", "native", or "mock" (tests).
+        backend: "auto" (default; fast native launching, fail-closed
+            until the native runtime ships in a build -- it never falls
+            back silently), "native"/"fast-native", "hf"/"hf-legacy"
+            (explicit legacy runtime), or "mock" (tests).
         device: e.g. "cuda" or "cpu" (backend default when None).
         presented_window: max tokens presented to the model per request.
             Larger histories/corpora are served from memory tiers and only
@@ -70,22 +73,32 @@ class Model:
         return self.path.name
 
     # -- backend ------------------------------------------------------
+    @property
+    def resolved_backend(self) -> str:
+        """Backend "auto" resolves to, without loading anything."""
+        name = self._backend_name
+        if name in ("auto", "native", "fast-native"):
+            return "native"
+        if name in ("hf", "hf-legacy"):
+            return "hf"
+        if name == "mock":
+            return "mock"
+        raise BackendUnavailableError(f"unknown backend: {name}")
+
     def _get_backend(self) -> Backend:
         if self._backend is None:
-            name = self._backend_name
-            if self._manifest is None and name in ("auto", "hf"):
+            name = self.resolved_backend
+            if self._manifest is None and name in ("native", "hf"):
                 self._manifest, self._size = _sfw.load_manifest(self.path)
-            if name in ("auto", "hf"):
+            if name == "hf":
                 self._backend = HFBackend(
                     self.path, self._manifest,
                     device=self._device, presented_window=self.presented_window,
                 )
             elif name == "mock":
                 self._backend = MockBackend()
-            elif name == "native":
-                self._backend = NativeBackend()
-            else:
-                raise BackendUnavailableError(f"unknown backend: {name}")
+            else:  # native: fast streamed load, fail-closed generation
+                self._backend = NativeBackend(self.path, self._manifest)
             self._backend.load()
         return self._backend
 
