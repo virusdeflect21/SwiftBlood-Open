@@ -12,9 +12,14 @@ GPU support, key-gated finetuning, and non-gated quantization.
 > against persons/groups). License text from
 > [the-shop/mitnc](https://github.com/the-shop/mitnc), `versions/MITNC-1.0`;
 > upstream notices preserved in `LICENSE`, plus a custom
-> anti-abliteration/owner-key clause (Section 4): no abliteration,
-> uncensoring, refusal removal, weight modification, finetune, or
-> export without owner-key authorization. Source-available, not
+> anti-abliteration/owner-key clause (Section 4), a no-edit /
+> no-reverse-engineering / no-key-extraction clause (Section 5), and
+> a SwiftBlood-models-only-through-the-SwiftBlood-engine clause
+> (Section 6): no abliteration, uncensoring, refusal removal, weight
+> modification, finetune, export, engine editing, decompilation,
+> key extraction, or running/converting SwiftBlood models with any
+> other engine/runtime/converter without owner authorization
+> (official same-key quantization excepted). Source-available, not
 > legal advice. Third-party dependencies and
 > model weights keep their own licenses — never strip their notices.
 
@@ -228,6 +233,37 @@ This is integrity/ownership control, not DRM. Hosted enforcement —
 weights never leave the server, signed job requests, watermark/
 fingerprint lineage checks — is the strong control.
 
+## No editing / reverse engineering; models only in SwiftBlood
+
+License Sections 5-6 (custom additions stacked on MITNC-1.0,
+source-available) provide that, without owner authorization:
+
+- the engine and its key-gating/signature/permission controls may
+  not be edited, patched, forked for redistribution, reverse
+  engineered, decompiled, or disassembled, and no owner/demo key,
+  encrypted owner blob, signature, or permission control may be
+  extracted, brute-forced, stripped, or circumvented;
+- SwiftBlood model packages (`.sfw` + signed manifest, and adapters
+  or derivatives distributed under this license) may be used **only
+  through the SwiftBlood engine / official pipeline** — no other
+  engine, runtime, loader, framework, or converter, and no
+  conversion to GGUF/safetensors/ONNX/raw tensors for outside use.
+  The sole conversion exception is official SwiftBlood quantization
+  preserving the same `key_id`/public key/permissions/key gating.
+
+Base-license caveat: these clauses cover the SwiftBlood engine,
+`.sfw` packaging, manifests, and SwiftBlood modifications. They do
+not remove rights a base model's own license grants in the base
+weights themselves if independently obtained under that license;
+third-party dependencies keep their own licenses.
+
+Honest enforcement limit: this package is readable Python and `.sfw`
+files are readable by whoever holds them, so these are license and
+official-pipeline/hosted controls, not technical DRM — a determined
+holder can break the terms outside the official pipeline, at the
+cost of license termination. Hosted enforcement is the strong
+control.
+
 ## Security limits (honest)
 
 - A launch signature (Ed25519 + SHA-256) proves the manifest was
@@ -255,4 +291,9 @@ GPU/device handling, and runtime adapters. Inspect policy with
 MIT + No Claude License (`MITNC-1.0`), SPDX
 `LicenseRef-MITNC-1.0` — see [LICENSE](LICENSE). Source-available,
 not OSI Open Source. Commercial use is free for everyone who is not
-an Excluded Party as defined in the license.
+an Excluded Party as defined in the license, subject to the custom
+Sections 4-6 stacked on the MITNC base: anti-abliteration/owner-key
+authorization, no engine editing/reverse-engineering/key extraction,
+and SwiftBlood models usable only through the SwiftBlood engine
+(official same-key quantization excepted; base-model license rights
+in independently obtained base weights are not removed).

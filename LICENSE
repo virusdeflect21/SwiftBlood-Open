@@ -112,3 +112,73 @@ is furnished to do so, subject to the following conditions:
    weight modification, finetuning, or export without owner-key
    authorization is granted to the maximum extent permitted by law,
    and all remaining provisions remain in full effect.
+
+5. NO EDITING, REVERSE ENGINEERING, OR KEY EXTRACTION (custom addition).
+   This Section 5 is a custom addition by the copyright holder, stacked
+   on the MITNC-1.0 base text above, which is otherwise preserved. It
+   is a source-available license term, not legal advice. To the extent
+   the general MIT-style grant above conflicts with Sections 4-6,
+   Sections 4-6 control for the SwiftBlood engine, the .sfw format,
+   signed manifests, and SwiftBlood model packages.
+
+   Except with prior written authorization from the copyright holder
+   (or, for a specific model, authorization proven by that model's
+   owner key as provided in Section 4), no person may:
+   (a) edit, modify, patch, fork for redistribution, or create
+       derivative works of the SwiftBlood engine or its key-gating,
+       signature-verification, permission, anti-abliteration, or
+       demo-key controls;
+   (b) reverse engineer, decompile, disassemble, or otherwise attempt
+       to derive the internal design of the engine, the .sfw format,
+       signed manifests, or the key system, beyond reading the
+       published documentation and source made available for
+       permitted use;
+   (c) extract, recover, brute-force, bypass, strip, or circumvent
+       any owner key, demo key, encrypted owner blob, signature,
+       permission list, revocation check, or other access control;
+   (d) remove, alter, or obscure license, copyright, key_id,
+       fingerprint, provenance, or attribution notices; or
+   (e) use the Work to build a tool whose purpose is to do any of
+       the above.
+
+   Permitted use remains: launching/inference/inspection of models,
+   finetuning strictly within an owner-key or demo-key permission
+   grant through the official pipeline, and non-gated quantization
+   through the official engine that preserves the same key identity
+   (Section 6). Nothing in this Section restricts rights that
+   applicable law does not allow to be restricted.
+
+6. SWIFTBLOOD MODELS ONLY THROUGH THE SWIFTBLOOD ENGINE (custom
+   addition).
+   This Section 6 is a custom addition by the copyright holder,
+   stacked on the MITNC-1.0 base text above. It is a source-available
+   license term, not legal advice.
+
+   A SwiftBlood model package (.sfw file, signed manifest, and any
+   weights, adapters, or derivatives distributed under this license
+   or signed with a SwiftBlood owner/demo key) may be used only
+   through the SwiftBlood engine and official SwiftBlood pipeline.
+   Except with prior written authorization from the copyright holder
+   (or authorization proven by that model's owner key), no person
+   may load, run, serve, convert, export, or adapt such a model with
+   any other engine, runtime, loader, framework, or converter, or
+   convert it to another format (including GGUF, safetensors, ONNX,
+   or raw tensors) for use outside SwiftBlood. The sole conversion
+   exception is official SwiftBlood quantization that preserves the
+   same key_id, public key, permissions, and key gating.
+
+   Base-license caveat: Sections 4-6 apply to the SwiftBlood engine,
+   .sfw packaging, signed manifests, and SwiftBlood modifications.
+   They do not remove rights granted by a base model's own license
+   in the base weights themselves; a person who independently obtains
+   base weights under that base license keeps whatever rights that
+   license grants in those base weights. Third-party dependencies
+   likewise keep their own licenses.
+
+   Any copy, derivative, conversion, or use made in violation of
+   Section 5 or 6 is unauthorized, and the violator's rights under
+   this license terminate automatically, without affecting compliant
+   downstream recipients. If any part of Section 5 or 6 is held
+   unenforceable, no authorization for the prohibited acts is granted
+   to the maximum extent permitted by law, and all remaining
+   provisions remain in full effect.
