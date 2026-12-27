@@ -1,0 +1,12 @@
+// SwiftBlood Chat policy (chat-only builds: Android + terminal CLI).
+module chat;
+const DEFAULT_MAX_TOKENS: int = 256;
+const HARD_MAX_TOKENS: int = 8192;
+const STREAM_DEFAULT: bool = true;
+const HISTORY_MAX_MESSAGES: int = 512;
+fn clamp_chat_tokens(requested: int) -> int {
+    return clamp(requested, 1, HARD_MAX_TOKENS);
+}
+fn history_allowed(messages: int) -> bool {
+    return messages >= 0 and messages <= HISTORY_MAX_MESSAGES;
+}
