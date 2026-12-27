@@ -6,7 +6,17 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from swiftblood import Engine, Model, InvalidModelError, BackendUnavailableError  # noqa: E402
+from swiftblood import (  # noqa: E402
+    ActionBlockedError,
+    BackendUnavailableError,
+    Engine,
+    InvalidModelError,
+    Model,
+    FinetuneConfig,
+    SignatureError,
+    iter_dataset,
+    verify_launch_package,
+)
 
 REAL_SFW = os.environ.get("SWIFTBLOOD_TEST_SFW", "")
 
@@ -84,7 +94,7 @@ if __name__ == "__main__":
     unittest.main(verbosity=2)
 
 
-def _make_sfw(path):
+def _make_sfw(path, keygate=None, owner_blob=None):
     """Minimal valid .sfw: config + Q8 weights + tokenizer files."""
     import hashlib
     import json
@@ -120,6 +130,10 @@ def _make_sfw(path):
         "source_payload_bytes": len(payload),
         "swift_mini": {"kind": "full_model_q8"},
     }
+    if keygate is not None:
+        manifest["keygate"] = keygate
+    if owner_blob is not None:
+        manifest["owner_blob"] = owner_blob
     mbytes = json.dumps(manifest).encode()
     hdr = struct.Struct("<8sIIQQQQ32s32s16s").pack(
         b"SFWRAW01", 1, 0, len(files), len(tensors),
@@ -185,3 +199,174 @@ class TestFastLoad(unittest.TestCase):
                 {e["name"] for e in _sfw.tokenizer_entries(manifest)},
                 {"tokenizer.json", "tokenizer_config.json"},
             )
+
+# Precomputed signed fixtures (public key + signatures only; no private
+# key material in this repo). Embedded package binds the _make_sfw
+# payload SHA-256; sidecar binds SHA-256(b"weights-bytes").
+_KEYGATE = {'manifest': {'format': 'swiftblood-keygate/1', 'model': 'test-model', 'weights_sha256': 'bcea883f0719e8f3754cadd6666674d69e5a7fd6f87c844df4d73a71e26ea01e', 'public_key_hex': '03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8', 'key_id': '56475aa75463474c', 'permissions': {'launch': True, 'infer': True, 'inspect': True, 'finetune': 'key-required', 'train': 'key-required', 'export': 'key-required', 'modify': 'key-required'}, 'created_unix': 0}, 'signature_hex': '0323f7249a3f17ef474eb08f7d5461fdb67c0a2633548f1d8c567bc77416c2138286eba7b96eb7e0d5a0faf9cb8ca95986baa93364155f7312ae1e3ab373330c', 'alg': 'Ed25519', 'hash': 'SHA-256'}
+_SIDECAR = {'manifest': {'format': 'swiftblood-keygate/1', 'model': 'sidecar-model', 'weights_sha256': '47c46a5fa409889c23e4d12bdc28a077a7ccc8a92c8dd2bfbe3d7d9c6c227e67', 'public_key_hex': '03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8', 'key_id': '56475aa75463474c', 'permissions': {'launch': True, 'infer': True, 'inspect': True, 'finetune': 'key-required', 'train': 'key-required', 'export': 'key-required', 'modify': 'key-required'}, 'created_unix': 0}, 'signature_hex': 'd492119d4410243bfbd0966a58b8a7cc3a70f79f76199ddb1ce07588a111cd46aaa7d4f36c10b247bd863c20e1365591533e6532f9f1e3e198f2e4807fbde40f', 'alg': 'Ed25519', 'hash': 'SHA-256'}
+_OWNER_BLOB = {'format': 'swiftblood-owner-blob/1', 'purpose': 'training-metadata', 'salt_hex': '44eac7371017443b6de9a63e922066e3', 'nonce_hex': '6be1a7f1d5be64bc3989c704', 'ciphertext_hex': '37b0b9f559e6d6bd55361dce7767ffbe54', 'hmac_sha256_hex': 'c021858519083b7a78d890712f8859dfa29002991b455e513129bc931e2db897'}
+_FINETUNE_PROOF = {'action': 'finetune', 'key_id': '56475aa75463474c', 'nonce_hex': '000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f', 'challenge_sig_hex': '68cac050eff3b1fd4860979fe4cc4139505718240c85b3f1dadd9e373821e0b6b489e651d3ac3b6505bce3d5fcb2bef7e87ed88acb19f74027b7c24167205401'}
+
+
+class TestLaunchSignature(unittest.TestCase):
+    def test_signed_launch_allowed_and_inspect(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "model.sfw"
+            _make_sfw(p, keygate=_KEYGATE, owner_blob=_OWNER_BLOB)
+            m = Model(p, require_signature=True,
+                      expected_key_id="56475aa75463474c")
+            info = m.inspect()
+            self.assertTrue(info.signed)
+            self.assertEqual(info.key_id, "56475aa75463474c")
+            self.assertTrue(info.owner_blob_present)
+            self.assertEqual(info.owner_blob_purpose, "training-metadata")
+            self.assertEqual(m.owner_blob["ciphertext_bytes"], 17)
+            self.assertNotIn("ciphertext_hex", m.owner_blob)
+            self.assertTrue(m.authorize_action("launch")["allowed"])
+
+    def test_unsigned_default_ok_require_signature_blocks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "model.sfw"
+            _make_sfw(p)
+            self.assertFalse(Model(p).inspect().signed)
+            with self.assertRaises(SignatureError):
+                Model(p, require_signature=True)
+            with self.assertRaises(SignatureError):
+                Model(p, expected_key_id="56475aa75463474c")
+
+    def test_tampered_signature_and_wrong_pin_and_revoked(self):
+        import copy
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "model.sfw"
+            bad = copy.deepcopy(_KEYGATE)
+            bad["manifest"]["model"] = "evil"
+            _make_sfw(p, keygate=bad)
+            with self.assertRaises(SignatureError):
+                Model(p)
+            _make_sfw(p, keygate=_KEYGATE)
+            with self.assertRaises(SignatureError):
+                Model(p, expected_key_id="0000000000000000")
+            with self.assertRaises(SignatureError):
+                Model(p, revocations=["56475aa75463474c"])
+
+    def test_sidecar_verify_launch_package(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            w = Path(tmp) / "weights.bin"
+            w.write_bytes(b"weights-bytes")
+            res = verify_launch_package(_SIDECAR, w,
+                                        expected_key_id="56475aa75463474c")
+            self.assertTrue(res["allowed"])
+            w.write_bytes(b"tampered")
+            with self.assertRaises(SignatureError):
+                verify_launch_package(_SIDECAR, w)
+
+    def test_finetune_blocked_without_proof_allowed_with_proof(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "model.sfw"
+            _make_sfw(p, keygate=_KEYGATE, owner_blob=_OWNER_BLOB)
+            m = Model(p)
+            for action in ("finetune", "train", "export", "modify"):
+                with self.assertRaises(ActionBlockedError):
+                    m.authorize_action(action)
+            with self.assertRaises(ActionBlockedError):
+                m.authorize_action("finetune", {"action": "finetune"})
+            res = m.authorize_action("finetune", dict(_FINETUNE_PROOF))
+            self.assertTrue(res["allowed"])
+            with self.assertRaises(ActionBlockedError):  # replay
+                m.authorize_action("finetune", dict(_FINETUNE_PROOF))
+            challenge = m.make_action_challenge("finetune")
+            self.assertEqual(challenge["key_id"], "56475aa75463474c")
+            self.assertEqual(len(challenge["nonce_hex"]), 64)
+
+    def test_finetune_unsigned_blocked_and_bad_blob(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "model.sfw"
+            _make_sfw(p)
+            with self.assertRaises(ActionBlockedError):
+                Model(p).authorize_action("finetune", dict(_FINETUNE_PROOF))
+            _make_sfw(p, keygate=_KEYGATE,
+                      owner_blob={"format": "nope"})
+            with self.assertRaises(SignatureError):
+                Model(p)
+
+class TestFinetuneControls(unittest.TestCase):
+    # Dummy fixture key matching _KEYGATE (generated closed-side in
+    # production; this known test seed only unlocks the test fixture).
+    _KEY = bytes(range(32)).hex()
+    _WRONG = bytes(range(32, 64)).hex()
+
+    def _signed(self, tmp):
+        p = Path(tmp) / "model.sfw"
+        _make_sfw(p, keygate=_KEYGATE, owner_blob=_OWNER_BLOB)
+        data = Path(tmp) / "data.jsonl"
+        data.write_text('{"text": "hello"}\n'
+                        '{"messages": [{"role": "user", "content": "hi"},'
+                        ' {"role": "assistant", "content": "yo"}]}\n')
+        return p, data
+
+    def test_config_validation_and_dataset_streaming(self):
+        cfg = FinetuneConfig(method="full", optimizer="sgd",
+                             scheduler="linear", epochs=2, batch_size=4,
+                             grad_accum_steps=2, max_grad_norm=0.5)
+        cfg.validate()
+        with self.assertRaises(ValueError):
+            FinetuneConfig(method="nope").validate()
+        with self.assertRaises(ValueError):
+            FinetuneConfig(learning_rate=0).validate()
+        with tempfile.TemporaryDirectory() as tmp:
+            _, data = self._signed(tmp)
+            rows = list(iter_dataset(data))
+            self.assertEqual(rows[0], "hello")
+            self.assertIn("assistant: yo", rows[1])
+
+    def test_correct_key_unlocks_then_backend_fail_closed(self):
+        # No torch in this env: correct key must pass the gate, then
+        # training fail-closes clearly -- never fake success.
+        with tempfile.TemporaryDirectory() as tmp:
+            p, data = self._signed(tmp)
+            key_file = Path(tmp) / "key.txt"
+            key_file.write_text(self._KEY + "\n")
+            m = Model(p, require_signature=True)
+            try:
+                m.finetune(data, FinetuneConfig(max_steps=1),
+                           key_file=key_file, prompt_key=False)
+                self.fail("expected backend unavailable or real result")
+            except BackendUnavailableError as e:
+                self.assertIn("no training was run", str(e))
+                self.assertNotIn(self._KEY, str(e))
+
+    def test_wrong_key_blocks_and_never_echoed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p, data = self._signed(tmp)
+            m = Model(p, require_signature=True)
+            with self.assertRaises(ActionBlockedError) as ctx:
+                m.finetune(data, key=self._WRONG, prompt_key=False)
+            self.assertNotIn(self._WRONG, str(ctx.exception))
+            with self.assertRaises(ActionBlockedError):
+                m.finetune(data, prompt_key=False)  # no key at all
+
+    def test_cli_finetune_hidden_prompt_and_key_file(self):
+        from unittest import mock
+        from swiftblood import cli
+        with tempfile.TemporaryDirectory() as tmp:
+            p, data = self._signed(tmp)
+            # wrong key via hidden prompt -> exit 2, key not echoed
+            with mock.patch("swiftblood.training.getpass.getpass",
+                            return_value=self._WRONG) as gp:
+                rc = cli.main(["finetune", str(p), "--dataset", str(data),
+                               "--max-steps", "1"])
+            self.assertEqual(rc, 2)
+            gp.assert_called_once()
+            # correct key via key.txt -> unlocks, backend fail-closed (2)
+            key_file = Path(tmp) / "key.txt"
+            key_file.write_text(self._KEY)
+            rc = cli.main(["finetune", str(p), "--dataset", str(data),
+                           "--key-file", str(key_file),
+                           "--method", "full", "--optimizer", "adamw",
+                           "--scheduler", "cosine", "--lr", "0.0001",
+                           "--epochs", "1", "--batch-size", "2",
+                           "--grad-accum-steps", "2",
+                           "--max-grad-norm", "1.0", "--max-steps", "1"])
+            self.assertEqual(rc, 2)  # no torch here; not fake success
+

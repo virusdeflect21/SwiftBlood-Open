@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import secrets
 from pathlib import Path
 from typing import Iterator, Sequence
 
-from . import _blood, _sfw
+from . import _blood, _sfw, _verify
 from .backends import Backend, HFBackend, Message, MockBackend, NativeBackend
-from .errors import BackendUnavailableError, InvalidModelError
+from .errors import (
+    ActionBlockedError,
+    BackendUnavailableError,
+    InvalidModelError,
+)
 from .types import GenerationResult, ModelInfo, Stats
 
 
@@ -28,6 +33,9 @@ class Model:
             Larger histories/corpora are served from memory tiers and only
             the presented window is prefilled.
         validate: validate the file on construction (fail-closed).
+        expected_key_id: pin the launch-signature signer key_id.
+        revocations: signer key_ids to reject.
+        require_signature: reject unsigned model files.
     """
 
     def __init__(
@@ -38,6 +46,9 @@ class Model:
         device: str | None = None,
         presented_window: int | None = None,
         validate: bool = True,
+        expected_key_id: str | None = None,
+        revocations=None,
+        require_signature: bool = False,
     ):
         self.path = Path(path)
         # Default + clamping are Blood policy decisions.
@@ -49,8 +60,12 @@ class Model:
         self.presented_window = engine_blood.call("clamp_presented_window", presented_window)
         self._manifest: dict | None = None
         self._size = 0
+        self._expected_key_id = expected_key_id
+        self._revocations = revocations
+        self._require_signature = require_signature
+        self._used_nonces: set[str] = set()
         if validate:
-            self._manifest, self._size = _sfw.load_manifest(self.path)
+            self._manifest, self._size = self._load_manifest()
         else:
             try:
                 self._size = self.path.stat().st_size
@@ -61,12 +76,94 @@ class Model:
         self._backend: Backend | None = None
         self.last_stats: Stats | None = None
 
-    # -- info ---------------------------------------------------------
-    def inspect(self) -> ModelInfo:
-        """Minimal info only: name, size, status."""
+    def _load_manifest(self):
+        return _sfw.load_manifest(
+            self.path,
+            expected_key_id=self._expected_key_id,
+            revocations=self._revocations,
+            require_signature=self._require_signature,
+        )
+
+    def _ensure_manifest(self) -> dict:
         if self._manifest is None:
-            self._manifest, self._size = _sfw.load_manifest(self.path)
-        return ModelInfo(name=self.path.name, size_bytes=self._size, status="OK")
+            self._manifest, self._size = self._load_manifest()
+        return self._manifest
+
+    # -- info ---------------------------------------------------------
+    @property
+    def signed(self) -> bool:
+        return bool(self._ensure_manifest().get("keygate"))
+
+    @property
+    def key_id(self) -> str | None:
+        """Verified signer key_id, or None for an unsigned model."""
+        keygate = self._ensure_manifest().get("keygate")
+        return keygate["manifest"]["key_id"] if keygate else None
+
+    @property
+    def owner_blob(self) -> dict:
+        """Encrypted owner blob presence metadata (never decrypted)."""
+        return _verify.owner_blob_metadata(
+            self._ensure_manifest().get("owner_blob"))
+
+    def inspect(self) -> ModelInfo:
+        """Minimal info: name, size, status, signer/owner-blob presence."""
+        self._ensure_manifest()
+        blob = self.owner_blob
+        return ModelInfo(
+            name=self.path.name, size_bytes=self._size, status="OK",
+            key_id=self.key_id, signed=self.signed,
+            owner_blob_present=blob["present"],
+            owner_blob_purpose=blob["purpose"],
+        )
+
+    # -- finetune controls (verify-only; no private key, no training) --
+    def make_action_challenge(self, action: str) -> dict:
+        """Challenge for an owner key to sign *outside* this package.
+
+        Keys are generated only by the closed-source side; this open
+        package allows finetuning via keys by verifying the resulting
+        proof, and never generates or handles private keys.
+
+        Finetune-class actions (finetune/train/export/modify/merge/
+        distill) are blocked by authorize_action() unless presented a
+        proof signed by the owner private key over this challenge.
+        """
+        manifest = self._ensure_manifest()
+        if not manifest.get("keygate"):
+            raise ActionBlockedError(
+                f"{action} is blocked: model is unsigned, no owner key")
+        return _verify.action_challenge(
+            action, self.key_id, manifest["payload_sha256"],
+            secrets.token_hex(32))
+
+    def authorize_action(self, action: str, proof: dict | None = None) -> dict:
+        """Allow launch-class actions; block finetune-class w/o key proof.
+
+        ``proof`` = {"action", "key_id", "nonce_hex",
+        "challenge_sig_hex"} signed externally by the owner key.
+        Each nonce is consumed once per process (replay guard).
+        """
+        manifest = self._ensure_manifest()
+        if action in _verify.ACTIONS_LAUNCH:
+            return {"allowed": True, "action": action,
+                    "key_id": self.key_id, "proof": "none-required"}
+        if action not in _verify.ACTIONS_GATED:
+            raise ActionBlockedError(f"unknown action {action!r} (fail-closed)")
+        if not manifest.get("keygate"):
+            raise ActionBlockedError(
+                f"{action} is blocked: owner key proof required")
+        result = _verify.verify_action_proof(
+            manifest["keygate"], action, proof,
+            expected_weights_sha256=manifest["payload_sha256"],
+            expected_key_id=self._expected_key_id,
+            revocations=self._revocations,
+        )
+        nonce = result["nonce_hex"]
+        if nonce in self._used_nonces:
+            raise ActionBlockedError(f"{action} is blocked: proof replayed")
+        self._used_nonces.add(nonce)
+        return result
 
     @property
     def name(self) -> str:
@@ -89,7 +186,7 @@ class Model:
         if self._backend is None:
             name = self.resolved_backend
             if self._manifest is None and name in ("native", "hf"):
-                self._manifest, self._size = _sfw.load_manifest(self.path)
+                self._manifest, self._size = self._load_manifest()
             if name == "hf":
                 self._backend = HFBackend(
                     self.path, self._manifest,
@@ -184,6 +281,19 @@ class Model:
             messages, max_tokens=max_tokens, temperature=temperature
         )
 
+    def finetune(self, dataset, config=None, *, eval_dataset=None,
+                 key=None, key_file=None, prompt_key=True, **config_kwargs):
+        """Finetune this .sfw via owner key (hidden prompt or key file).
+
+        Wrong/no key blocks before training. See FinetuneConfig for
+        PyTorch-style controls (optimizer/scheduler/lr/epochs/batch/
+        grad-accum/clip/LoRA-or-full/checkpoint/resume/eval/export).
+        """
+        from .training import finetune as _finetune
+        return _finetune(self, dataset, config, eval_dataset=eval_dataset,
+                         key=key, key_file=key_file, prompt_key=prompt_key,
+                         **config_kwargs)
+
     def stats(self) -> dict:
         """Stats from the last generation (TPS/prefill/TTFT), if any."""
         return self.last_stats.as_dict() if self.last_stats else {}
@@ -202,10 +312,16 @@ class Engine:
         backend: str = "auto",
         device: str | None = None,
         presented_window: int | None = None,
+        expected_key_id: str | None = None,
+        revocations=None,
+        require_signature: bool = False,
     ):
         self.backend = backend
         self.device = device
         self.presented_window = presented_window
+        self.expected_key_id = expected_key_id
+        self.revocations = revocations
+        self.require_signature = require_signature
 
     def load(self, path: str | Path) -> Model:
         return Model(
@@ -213,6 +329,9 @@ class Engine:
             backend=self.backend,
             device=self.device,
             presented_window=self.presented_window,
+            expected_key_id=self.expected_key_id,
+            revocations=self.revocations,
+            require_signature=self.require_signature,
         )
 
     def policy(self) -> dict:

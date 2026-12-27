@@ -71,6 +71,73 @@ swiftblood model.sfw --backend hf            # interactive
   Larger histories are served from memory tiers; only the presented
   window is prefilled.
 
+## Launch signatures and finetune controls
+
+A model package may carry a signed launch manifest (public key,
+`key_id`, Ed25519 signature, bound SHA-256). Launching verifies it --
+no key needed:
+
+```python
+model = Model("model.sfw", require_signature=True,
+              expected_key_id="56475aa75463474c")  # pin the signer
+print(model.inspect())       # signed / key_id / owner_blob_present
+print(model.authorize_action("launch"))    # allowed, no key
+model.authorize_action("finetune")         # blocked: key proof required
+```
+
+Finetune-class actions (`finetune`/`train`/`export`/`modify`/`merge`/
+`distill`) are blocked unless presented a proof signed *outside* this
+package by the owner private key over `model.make_action_challenge(...)`.
+Only the closed-source side generates keys and signs packages. This
+open package allows finetuning *via keys* through the verify/challenge
+interface above, and is verify-only: it contains no private-key
+handling, no signing/key generation, and no training code. An encrypted owner blob
+(training metadata) may be present in the package; only its presence
+metadata is exposed, never decrypted here.
+
+Honest limit: a signature proves the manifest was signed by the holder
+of the matching private key and the bound bytes are unchanged. Pin
+`expected_key_id` to authenticate *whose* key it is. Readable weights
+can still be copied and used with other tooling -- key gating controls
+the official pipeline/hosted service, it is not DRM.
+
+CLI: `swiftblood model.sfw --inspect --require-signature
+--expected-key-id <id>`, `swiftblood model.sfw --check-action finetune`
+(blocked without `--proof proof.json`).
+
+### Finetuning via key (console)
+
+```bash
+swiftblood finetune model.sfw --dataset data.jsonl \
+  --method lora --lr 1e-4 --epochs 2 --batch-size 4 \
+  --grad-accum-steps 2 --optimizer adamw --scheduler cosine \
+  --max-grad-norm 1.0 --seq-len 1024 \
+  --eval-dataset eval.jsonl --eval-steps 50 \
+  --save-steps 100 --output-dir out
+# Owner key (hidden): ********   <- hidden prompt, never echoed/logged
+# or: --key-file key.txt
+```
+
+Correct key unlocks finetuning that `.sfw`; wrong key blocks before
+any training. Python API mirrors it with full PyTorch-style controls
+(`FinetuneConfig`: dataset streaming, optimizer/scheduler/lr/epochs/
+batch/grad-accum/clip, LoRA or full, checkpoint/resume/eval/export):
+
+```python
+from swiftblood import Model, FinetuneConfig
+model = Model("model.sfw", require_signature=True)
+result = model.finetune("data.jsonl", FinetuneConfig(
+    method="lora", learning_rate=1e-4, epochs=2, batch_size=4,
+    grad_accum_steps=2, optimizer="adamw", scheduler="cosine",
+    max_grad_norm=1.0, streaming=True, save_steps=100,
+    eval_steps=50, resume_from=None, output_dir="out"),
+    eval_dataset="eval.jsonl")  # asks owner key, hidden prompt
+```
+
+Training is real or it does not run: install `swiftblood[hf]` (plus
+`swiftblood[adapter]` for LoRA) or finetune fail-closes with a clear
+backend-unavailable error after key unlock -- never fake training.
+
 ## Safety
 
 Model files are validated fail-closed before loading: one sequential
@@ -99,7 +166,7 @@ validates `.sfw` files, and adapts the runtime backend. Defaults and
 policy decisions (presented window, chunking, budgets, tiers) come
 from Blood; inspect them with `Engine().policy()`.
 
-Honest proportion (v0.2.0, unchanged in v0.3.0): Blood modules are ~270 lines vs ~990 lines
+Honest proportion (v0.2.0, unchanged in v0.4.0): Blood modules are ~270 lines vs ~990 lines
 of Python host — policy logic is in Blood, but the host (interpreter,
 file validation, runtime adapter) is still larger by line count. The
 native Blood runtime will shrink the Python side further.

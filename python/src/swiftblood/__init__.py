@@ -10,24 +10,36 @@
     print(model.stats())  # TPS / prefill / TTFT of last run
 """
 
+from ._verify import verify_launch_package
 from .errors import (
+    ActionBlockedError,
     BackendUnavailableError,
     GenerationError,
     InvalidModelError,
+    SignatureError,
     SwiftBloodError,
 )
 from .model import Engine, Model
+from .training import FinetuneConfig, Trainer, TrainResult, finetune, iter_dataset
 from .types import GenerationResult, ModelInfo, Stats
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 __all__ = [
     "Engine",
     "Model",
     "GenerationResult",
     "ModelInfo",
     "Stats",
+    "verify_launch_package",
+    "FinetuneConfig",
+    "Trainer",
+    "TrainResult",
+    "finetune",
+    "iter_dataset",
     "SwiftBloodError",
     "InvalidModelError",
+    "SignatureError",
+    "ActionBlockedError",
     "BackendUnavailableError",
     "GenerationError",
     "__version__",

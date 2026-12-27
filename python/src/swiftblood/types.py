@@ -9,6 +9,14 @@ class ModelInfo:
     name: str
     size_bytes: int
     status: str = "OK"
+    # Signer key_id when the .sfw carries a verified launch signature,
+    # else None (unsigned package; see Model(require_signature=True)).
+    key_id: str | None = None
+    signed: bool = False
+    # Encrypted owner blob (training metadata) presence only; the public
+    # launching package never decrypts it.
+    owner_blob_present: bool = False
+    owner_blob_purpose: str | None = None
 
 
 @dataclass

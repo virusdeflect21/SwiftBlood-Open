@@ -12,3 +12,11 @@ class BackendUnavailableError(SwiftBloodError):
 
 class GenerationError(SwiftBloodError):
     """Generation failed."""
+
+
+class SignatureError(SwiftBloodError):
+    """A signed launch package failed signature/SHA-256 verification."""
+
+
+class ActionBlockedError(SwiftBloodError):
+    """Action blocked: finetune-class actions need owner key proof."""

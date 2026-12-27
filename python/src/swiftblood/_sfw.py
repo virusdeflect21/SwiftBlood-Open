@@ -8,7 +8,8 @@ import struct
 from pathlib import Path
 from typing import Any
 
-from .errors import InvalidModelError
+from . import _verify
+from .errors import InvalidModelError, SignatureError
 
 _MAGIC = b"SFWRAW01"
 _HDR = struct.Struct("<8sIIQQQQ32s32s16s")
@@ -43,8 +44,21 @@ def _hash_range(f, start: int, length: int):
     return h
 
 
-def load_manifest(path: str | Path) -> tuple[dict[str, Any], int]:
-    """Validate a .sfw file fail-closed. Returns (manifest, size_bytes)."""
+def load_manifest(
+    path: str | Path,
+    *,
+    expected_key_id: str | None = None,
+    revocations=None,
+    require_signature: bool = False,
+) -> tuple[dict[str, Any], int]:
+    """Validate a .sfw file fail-closed. Returns (manifest, size_bytes).
+
+    If the manifest embeds a signed launch package (``"keygate"``), its
+    Ed25519 signature is verified and its bound SHA-256 must equal the
+    payload hash; any failure rejects the file. Unsigned files load as
+    before unless ``require_signature`` or ``expected_key_id`` is given.
+    Launching never needs a private key.
+    """
     p = Path(path)
     try:
         size = p.stat().st_size
@@ -123,6 +137,20 @@ def load_manifest(path: str | Path) -> tuple[dict[str, Any], int]:
     kind = (manifest.get("swift_mini") or {}).get("kind")
     if kind not in ("full_model_q8", "lora_adapter"):
         raise InvalidModelError("invalid model file")
+    # Encrypted owner blob: presence/structure only, never decrypted here.
+    _verify.owner_blob_metadata(manifest.get("owner_blob"))
+    keygate = manifest.get("keygate")
+    if keygate is None:
+        if require_signature or expected_key_id is not None:
+            raise SignatureError("model file is not signed")
+    else:
+        # Verify-only: signature + bound SHA-256 == payload hash.
+        _verify.verify_signed_package(
+            keygate,
+            expected_weights_sha256=manifest["payload_sha256"],
+            expected_key_id=expected_key_id,
+            revocations=revocations,
+        )
     return manifest, size
 
 
