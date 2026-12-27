@@ -1,0 +1,40 @@
+// PulseCommit semantics: draft untrusted, verify in one pass,
+// commit the longest exact prefix, roll back via locality journals.
+module pulsecommit;
+
+const DEFAULT_GAMMA: int = 4;
+const MAX_GAMMA: int = 8;
+const JOURNAL_BUDGET_BYTES: int = 380000;
+const DRAFT_TRUSTED: bool = false;
+const VERIFY_ONE_PASS: bool = true;
+
+fn gamma_for_alpha(alpha_milli: int) -> int {
+    return if alpha_milli >= 900 then MAX_GAMMA
+           else if alpha_milli >= 800 then 6
+           else if alpha_milli >= 600 then DEFAULT_GAMMA
+           else if alpha_milli >= 400 then 2
+           else 0;
+}
+
+fn verify_rows(gamma: int) -> int {
+    return gamma + 1;
+}
+
+// Commit length is bounded by the first mismatch; never beyond it.
+fn commit_len(gamma: int, first_mismatch: int) -> int {
+    return if first_mismatch < 0 then gamma + 1
+           else min(first_mismatch, gamma);
+}
+
+fn rollback_bytes(state_bytes: int, journal_bytes: int) -> int {
+    return min(state_bytes, journal_bytes);
+}
+
+fn journal_fits(journal_bytes: int) -> bool {
+    return journal_bytes <= JOURNAL_BUDGET_BYTES;
+}
+
+// No measured acceptance rate, no speculative claim.
+fn speculative_claim_allowed(alpha_measured: bool) -> bool {
+    return alpha_measured;
+}

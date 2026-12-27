@@ -1,0 +1,42 @@
+// Memory tiers and presented-window policy.
+// Virtual context is large; only the presented window is prefilled.
+module memory;
+
+const VIRTUAL_CONTEXT_TOKENS: int = 15000000;
+const PRESENTED_WINDOW: int = 8192;
+const RECENT_EXACT_TOKENS: int = 4096;
+const CHUNK_WORDS: int = 200;
+const RETRIEVAL_K: int = 20;
+const STATE_BYTES: int = 638976;
+const INDEX_ON_GPU: bool = false;
+const REINJECT_LABELLED: bool = true;
+const POISON_QUARANTINE: bool = true;
+
+// Tier ids: 0 state, 1 recent exact, 2 episodic, 3 claims, 4 summaries.
+fn tier_for_age_tokens(age: int) -> int {
+    return if age <= RECENT_EXACT_TOKENS then 1
+           else if age <= VIRTUAL_CONTEXT_TOKENS then 2
+           else 4;
+}
+
+fn presented_tokens(corpus_tokens: int, requested: int) -> int {
+    return min(corpus_tokens, clamp(requested, 128, PRESENTED_WINDOW * 4));
+}
+
+fn retrieval_chunks(presented: int) -> int {
+    return clamp(presented / (CHUNK_WORDS * 4), 1, RETRIEVAL_K);
+}
+
+// Newer verified facts win; untrusted chunks never overwrite canon.
+fn claim_wins(new_trusted: bool, new_version: int, old_version: int) -> bool {
+    return new_trusted and new_version > old_version;
+}
+
+fn forget_applies(content_match: bool, exact_chunk_match: bool) -> bool {
+    return content_match or exact_chunk_match;
+}
+
+fn index_bytes_estimate(corpus_tokens: int) -> int {
+    // ~6-7 bytes/token packed index accounting (floor, synthetic).
+    return corpus_tokens * 13 / 2;
+}

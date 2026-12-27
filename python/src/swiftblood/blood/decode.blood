@@ -1,0 +1,35 @@
+// Decode policy: static shapes, device-side sampling, emission.
+module decode;
+
+const STATIC_CACHE: bool = true;
+const DEVICE_ARGMAX: bool = true;
+const GRAPH_LAUNCHES_PER_TOKEN: int = 1;
+const HOST_SYNCS_PER_TOKEN: int = 0;
+const DETOK_RING: bool = true;
+const DEFAULT_TEMPERATURE_MILLI: int = 0;
+const CEILING_TPS_Q8: int = 175;
+const TARGET_TPS: int = 100;
+
+fn greedy(temperature_milli: int) -> bool {
+    return temperature_milli <= 0;
+}
+
+// Expected tokens per weight pass under speculative verify.
+// alpha_milli is acceptance rate x1000; gamma is draft length.
+fn expected_tokens_milli(gamma: int, alpha_milli: int) -> int {
+    return if gamma <= 0 then 1000
+           else 1000 + gamma * alpha_milli / 2;
+}
+
+fn tps_estimate_milli(base_tps: int, gamma: int, alpha_milli: int) -> int {
+    return base_tps * expected_tokens_milli(gamma, alpha_milli) / 1000;
+}
+
+fn meets_target(tps: int) -> bool {
+    return tps >= TARGET_TPS;
+}
+
+// Batch aggregate throughput is not latency; label it separately.
+fn is_latency_tps(batch: int) -> bool {
+    return batch == 1;
+}

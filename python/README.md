@@ -79,3 +79,17 @@ the `.sfw` file itself — treat distribution accordingly.
 ## License
 
 All rights reserved unless a separate license is provided with a release.
+
+## Blood core
+
+Core policy logic is written in Blood (`src/swiftblood/blood/*.blood`:
+engine, memory, prefill, decode, exactness, streamsplice, pulsecommit).
+Python is the thin host: it parses/checks/evaluates Blood modules,
+validates `.sfw` files, and adapts the runtime backend. Defaults and
+policy decisions (presented window, chunking, budgets, tiers) come
+from Blood; inspect them with `Engine().policy()`.
+
+Honest proportion (v0.2.0): Blood modules are ~270 lines vs ~990 lines
+of Python host — policy logic is in Blood, but the host (interpreter,
+file validation, runtime adapter) is still larger by line count. The
+native Blood runtime will shrink the Python side further.

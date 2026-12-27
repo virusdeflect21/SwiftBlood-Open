@@ -3,7 +3,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Iterator, Sequence
 
-from . import _sfw
+from . import _blood, _sfw
 from .backends import Backend, HFBackend, Message, MockBackend, NativeBackend
 from .errors import BackendUnavailableError, InvalidModelError
 from .types import GenerationResult, ModelInfo, Stats
@@ -33,13 +33,17 @@ class Model:
         *,
         backend: str = "auto",
         device: str | None = None,
-        presented_window: int = 8192,
+        presented_window: int | None = None,
         validate: bool = True,
     ):
         self.path = Path(path)
-        if presented_window < 128:
-            raise ValueError("presented_window must be >= 128")
-        self.presented_window = presented_window
+        # Default + clamping are Blood policy decisions.
+        engine_blood = _blood.load_modules()["engine"]
+        if presented_window is None:
+            presented_window = engine_blood.consts["DEFAULT_PRESENTED_WINDOW"]
+        if presented_window < engine_blood.consts["MIN_PRESENTED_WINDOW"]:
+            raise ValueError("presented_window too small")
+        self.presented_window = engine_blood.call("clamp_presented_window", presented_window)
         self._manifest: dict | None = None
         self._size = 0
         if validate:
@@ -103,10 +107,11 @@ class Model:
     # -- inference ----------------------------------------------------
     @staticmethod
     def _check(prompt: str, max_tokens: int) -> None:
-        if not isinstance(prompt, str) or len(prompt) > 1_000_000:
+        engine_blood = _blood.load_modules()["engine"]
+        if not isinstance(prompt, str) or not engine_blood.call("prompt_allowed", len(prompt)):
             raise ValueError("prompt too large")
-        if not (1 <= max_tokens <= 8192):
-            raise ValueError("max_tokens must be between 1 and 8192")
+        if engine_blood.call("clamp_max_tokens", max_tokens) != max_tokens:
+            raise ValueError("max_tokens out of range")
 
     def generate(
         self,
@@ -183,7 +188,7 @@ class Engine:
         *,
         backend: str = "auto",
         device: str | None = None,
-        presented_window: int = 8192,
+        presented_window: int | None = None,
     ):
         self.backend = backend
         self.device = device
@@ -196,6 +201,10 @@ class Engine:
             device=self.device,
             presented_window=self.presented_window,
         )
+
+    def policy(self) -> dict:
+        """Effective policy, computed by the Blood core modules."""
+        return _blood.policy()
 
     # Alias familiar from other bindings
     def from_file(self, path: str | Path) -> Model:

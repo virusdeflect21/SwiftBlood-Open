@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "swiftblood"
-version = "0.1.0"
+version = "0.2.0"
 description = "Python bindings for launching .sfw models"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -29,3 +29,6 @@ Repository = "https://github.com/virusdeflect21/SwiftBlood-Open"
 
 [tool.setuptools.packages.find]
 where = ["src"]
+
+[tool.setuptools.package-data]
+swiftblood = ["blood/*.blood"]

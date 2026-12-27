@@ -1,0 +1,40 @@
+// Exactness lattice and residency budgets as Blood types/policy.
+// Ranks: 4 Exact, 3 CanonicalTree, 2 BoundedApprox, 1 Reinjected, 0 Pruned.
+// No silent promotion: a result keeps the weakest tier that produced it.
+module exactness;
+
+const TIER_EXACT: int = 4;
+const TIER_CANONICAL_TREE: int = 3;
+const TIER_BOUNDED_APPROX: int = 2;
+const TIER_REINJECTED: int = 1;
+const TIER_PRUNED: int = 0;
+const VRAM_BUDGET_BYTES: int = 2000000000;
+const RAM_BUDGET_BYTES: int = 500000000;
+const CUDA_RESERVE_BYTES: int = 134217728;
+const FMA_IN_EXACT: bool = false;
+const SPLIT_K_IN_EXACT: bool = false;
+const SPLIT_K_IN_CANONICAL: bool = true;
+
+fn combine_tier(a: int, b: int) -> int {
+    return min(a, b);
+}
+
+fn can_claim_exact(tier: int) -> bool {
+    return tier >= TIER_CANONICAL_TREE;
+}
+
+fn promotion_allowed(from_tier: int, to_tier: int, reverified: bool) -> bool {
+    return to_tier <= from_tier or reverified;
+}
+
+fn fits_vram(weights: int, kv: int, scratch: int) -> bool {
+    return weights + kv + scratch + CUDA_RESERVE_BYTES <= VRAM_BUDGET_BYTES;
+}
+
+fn fits_ram(resident: int, staging: int) -> bool {
+    return resident + staging <= RAM_BUDGET_BYTES;
+}
+
+fn headroom_vram(weights: int, kv: int, scratch: int) -> int {
+    return VRAM_BUDGET_BYTES - weights - kv - scratch - CUDA_RESERVE_BYTES;
+}

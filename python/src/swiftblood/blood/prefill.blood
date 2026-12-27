@@ -1,0 +1,42 @@
+// Prefill policy: chunking, presented window, reuse, TTFT budget.
+module prefill;
+
+const CHUNK_SMALL: int = 512;
+const CHUNK_DEFAULT: int = 1024;
+const CHUNK_LARGE: int = 2048;
+const LM_HEAD_LAST_ONLY: bool = true;
+const PREFIX_CACHE: bool = true;
+const PERSISTENT_CHECKPOINT: bool = true;
+const ASYNC_INDEX_LANE: bool = true;
+const TTFT_BUDGET_MS: int = 3000;
+const PRESENTED_TTFT_BUDGET_MS: int = 1000;
+
+fn chunk_size(prompt_tokens: int) -> int {
+    return if prompt_tokens <= 4096 then CHUNK_SMALL
+           else if prompt_tokens <= 16384 then CHUNK_DEFAULT
+           else CHUNK_LARGE;
+}
+
+fn chunks_needed(prompt_tokens: int) -> int {
+    return (prompt_tokens + chunk_size(prompt_tokens) - 1) / chunk_size(prompt_tokens);
+}
+
+// Prefill once per (context x identity); delta tokens afterwards.
+fn tokens_to_prefill(total_tokens: int, cached_tokens: int, identity_changed: bool) -> int {
+    return if identity_changed then total_tokens
+           else max(0, total_tokens - cached_tokens);
+}
+
+fn use_prefix_cache(cached_tokens: int, identity_changed: bool) -> bool {
+    return PREFIX_CACHE and cached_tokens > 0 and not identity_changed;
+}
+
+// Raw bulk ingest is async; interactive requests present a window.
+fn interactive_prefill_tokens(corpus_tokens: int, presented: int) -> int {
+    return min(corpus_tokens, presented);
+}
+
+fn within_ttft_budget(estimated_ms: int, presented_only: bool) -> bool {
+    return if presented_only then estimated_ms <= PRESENTED_TTFT_BUDGET_MS
+           else estimated_ms <= TTFT_BUDGET_MS;
+}

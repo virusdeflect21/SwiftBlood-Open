@@ -1,0 +1,44 @@
+// SwiftBlood engine scheduling policy.
+// Blood owns decisions; the Python host only executes them.
+module engine;
+
+const DEFAULT_PRESENTED_WINDOW: int = 8192;
+const MIN_PRESENTED_WINDOW: int = 128;
+const MAX_PRESENTED_WINDOW: int = 32768;
+const DEFAULT_MAX_TOKENS: int = 256;
+const HARD_MAX_TOKENS: int = 8192;
+const MAX_PROMPT_CHARS: int = 1000000;
+const LAUNCH_WARMUP_TOKENS: int = 16;
+const GRAPH_CAPTURE: bool = true;
+const SYNC_PER_TOKEN: int = 0;
+const SYNC_PER_CHUNK: int = 0;
+
+// Backend selection: 0 = host runtime, 1 = native, 2 = mock.
+// Native stays fail-closed until the native runtime ships.
+fn backend_code(requested: int, native_available: bool) -> int {
+    return if requested == 2 then 2
+           else if requested == 1 and native_available then 1
+           else if requested == 1 then 0 - 1
+           else 0;
+}
+
+fn clamp_presented_window(requested: int) -> int {
+    return clamp(requested, MIN_PRESENTED_WINDOW, MAX_PRESENTED_WINDOW);
+}
+
+fn clamp_max_tokens(requested: int) -> int {
+    return clamp(requested, 1, HARD_MAX_TOKENS);
+}
+
+fn prompt_allowed(chars: int) -> bool {
+    return chars >= 0 and chars <= MAX_PROMPT_CHARS;
+}
+
+// Scheduling: one graph launch per token/chunk, no host sync in the loop.
+fn launches_per_token(graph_captured: bool) -> int {
+    return if graph_captured then 1 else 0;
+}
+
+fn should_warmup(first_run: bool, static_shapes: bool) -> bool {
+    return first_run and static_shapes;
+}
